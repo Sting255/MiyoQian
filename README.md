@@ -9,6 +9,7 @@
     <img alt="Python" src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&style=flat-square">
     <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-1E9BFA?style=flat-square">
     <img alt="Encoding" src="https://img.shields.io/badge/encoding-UTF--8-2EA44F?style=flat-square">
+    <a href="https://github.com/Sting255/MiyoQian/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/Sting255/MiyoQian?style=flat-square"></a>
   </p>
   <p><sub>个人修改版，来源于 <a href="https://github.com/Marchen-orz/MiyoQian">Marchen-orz/MiyoQian</a></sub></p>
 </div>
@@ -42,7 +43,7 @@
 
 这份个人修改版比原版多出来的主要是这四样：
 
-- **本地验证码识别** —— 用本机 Chrome 直接解极验九宫格，不用付费打码服务（网页上有「环境自检」可先验证环境）
+- **本地验证码识别** —— 本机 Chrome + 极验专用分类模型，不用付费打码服务；失败时可看脱敏诊断（网页上有「环境自检」）
 - **出口 IP 防护** —— IP 在境外时暂停签到，避免异地登录风控
 - **账号间隔可调** —— 多账号之间随机等多久，直接在网页上改
 - **一批修复** —— 推送（兑换消息转义、崩溃/跳过/停止都可见、校验业务返回码、正文长度上限）、调度（配置写错不再静默失效）、抢购（同商品同时间的多账号各跑一条、不再兑换错商品）
@@ -100,7 +101,7 @@ uv sync
 uv run python main.py
 ```
 
-终端会打印地址，默认 **http://127.0.0.1:5890**（端口不可用时会自动换，以终端打印的为准）。本机这份 `config.yaml` 把 `web.port` 固定成了 `18990`，实际端口看日志或 `data/runtime.json` 里的 `port`。
+终端会打印地址，默认 **http://127.0.0.1:5890**（端口不可用时会自动换，以终端打印的为准）。实际端口看日志或 `data/runtime.json` 里的 `port`。
 
 **3. 登录账号**：在「账号」区点 **添加** → 点 **登录** → 选扫码（米游社 APP：我的 → 左上角扫一扫）或短信验证码。登录成功后卡片会显示 UID。
 
@@ -138,6 +139,8 @@ Start-ScheduledTask -TaskName MiyoQianWebUI
 Stop-ScheduledTask  -TaskName MiyoQianWebUI
 ```
 
+需要临时维护、明确禁止自动拉起时，在项目根目录新建一个名为 `STOP` 的空文件。看门狗启动和每次巡检都会检查它，存在时直接退出，不再启动服务；维护完成后删除 `STOP` 再启动即可。这个开关不能代替停止当前正在运行的服务。
+
 > ⚠️ 三个坑，照抄时注意：
 > 1. **动作别直接写 `powershell.exe`** —— 它会弹控制台窗口，`-WindowStyle Hidden` 也挡不住；所以这里走 `wscript.exe` + `.vbs`。
 > 2. **`-DontStopOnIdleEnd` 不能省** —— 默认设置会在"空闲结束"时停止任务，并**连带杀掉整个进程树**（服务凭空消失且日志无报错）。
@@ -160,7 +163,7 @@ Stop-ScheduledTask  -TaskName MiyoQianWebUI
 | 兑换 | 商品浏览/筛选、自动兑换开关、兑换计划 |
 | 日志 | 本次启动后的运行记录（历史在 `logs/miyouqian.log`） |
 
-顶部「停止」按钮可以中断正在跑的任务：账号间等待和等 IP 恢复会立刻中断；正在跑某个账号时会等它当前任务结束再停，不会硬杀进程。停止后仍会推一条结果，标题会写明是手动停止。
+顶部「停止」按钮可以中断正在跑的任务：账号间等待和等 IP 恢复会立刻中断；正在跑某个账号时会等它当前任务结束再停，不会硬杀进程。停止后仍会推一条结果，日志会记录收到了网页停止请求。
 
 多账号时可以在推送通道里勾「每跑完一个账号就推送一次」，不用等全部跑完（账号间隔可能长达 1~2 小时）。注意它和「只在失败时推送」是同一个开关在管：开了 `error_only` 之后，逐账号的**成功**推送也会被跳过。
 
@@ -184,6 +187,17 @@ Stop-ScheduledTask  -TaskName MiyoQianWebUI
 > `schedule.time` 记得加引号写成 `"09:00"`；不加引号 YAML 会当成数字 `540`（程序能认出来，但写清楚更好）。
 
 **完整的配置项、每个键的含义、验证码与 IP 防护的细节，都在 [docs/configuration.md](docs/configuration.md)。**
+
+### 本地验证码
+
+默认本地识别流程是「标准图标模板匹配 + 极验专用 ResNet18 照片分类 + 本机 Chrome 点击」，不是第三方付费打码。首次使用需联网下载约 43MB 模型到 `data/models/`，90 类标准模板已随仓库附带；专用模型不可用时回退通用 CLIP 模型。自定义 `model_path` 时保留原 CLIP 加载方式。
+
+- 每题只提交一次，失败交给外层重新获取，不反复点击旧图片。
+- 自动识别无法保证每次通过，米游币社区任务比游戏签到更容易触发风控。
+- 排查时看 `logs/miyouqian.log` 和最新的 `data/captcha_debug/session-*/diagnostics.jsonl`；记录耗时、选格、回调和脱敏网络状态，不包含 Cookie、`gt/challenge/validate` 或 URL 查询参数。
+- 这些运行目录都已加入 `.gitignore`，不要手动上传日志、现场图、`data/` 或 `config.yaml`。
+
+模型与标准模板来自 [Yiffyi/resnet-geetest-v3-nine-pic](https://huggingface.co/Yiffyi/resnet-geetest-v3-nine-pic) 及其配套数据集；只使用图像识别资源，不引入接口逆向或服务依赖。
 
 ## 命令行
 

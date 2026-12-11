@@ -61,6 +61,7 @@ function gtBoot() {
         }
         window.__gt.status = "success";
         window.__gt.message = "";
+        window.__gt.successAt = Date.now();
       });
       captchaObj.onError(function (error) {
         window.__gt.status = "error";
@@ -72,6 +73,8 @@ function gtBoot() {
         // nine.solve 只等待 success/error；关闭必须成为它能读取的终态。
         // 成功后的自动收起不能覆盖尚未被 Python 读取的验证结果。
         if (window.__gt.status === "success") return;
+        if (window.__gt.status === "ready" && typeof document.querySelector === "function"
+            && document.querySelector(".geetest_item_img")) return;
         window.__gt.status = "error";
         window.__gt.message = "onClose: 验证码窗口已关闭";
         window.__gt.result = null;

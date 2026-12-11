@@ -397,7 +397,9 @@ class BbsTasks:
     def _pass_bbs_captcha(self, messages: list[str], scene: str, attempt: int, max_retries: int) -> str:
         provider = captcha.active_provider_label(self.config)
         self._add(messages, f"{scene}触发验证码，正在调用{provider}({attempt}/{max_retries})")
+        create_started = time.monotonic()
         create_data = self.client.get_json(c.BBS_CREATE_VERIFICATION_URL, headers=self._headers())
+        self._add(messages, f"{scene}验证码初始化完成，耗时 {time.monotonic() - create_started:.1f} 秒")
         if create_data.get("retcode") != 0:
             self._add(messages, f"{scene}验证码初始化失败: {create_data.get('message')}")
             return ""
@@ -419,6 +421,7 @@ class BbsTasks:
         if not solution:
             self._add(messages, f"{scene}验证码识别失败，准备重新获取验证码")
             return ""
+        verify_started = time.monotonic()
         verify_data = self.client.post_json(
             c.BBS_VERIFY_VERIFICATION_URL,
             json={
@@ -428,6 +431,7 @@ class BbsTasks:
             },
             headers=self._headers(),
         )
+        self._add(messages, f"{scene}验证码校验接口返回，耗时 {time.monotonic() - verify_started:.1f} 秒")
         if verify_data.get("retcode") != 0:
             self._add(messages, f"{scene}验证码校验失败，准备重新获取验证码: {verify_data.get('message')}")
             return ""

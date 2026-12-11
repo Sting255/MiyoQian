@@ -297,7 +297,7 @@ class DailyScheduler:
             if self._stop_run.is_set():
                 # 用户主动停止：算「今天了结」，下次启动不再自动补跑
                 ok = True
-                self.log("签到任务已手动停止")
+                self.log("签到任务因停止请求而结束")
             elif self._unfinished_this_run:
                 # 是否启动补跑由 catch_up 和重试上限决定，这里只保留真实完成状态。
                 self.log("签到任务完成，但有账号没签成，已保留未完成状态")

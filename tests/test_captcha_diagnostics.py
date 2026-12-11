@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import json
+import base64
+import io
 import shutil
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -66,6 +68,7 @@ class CaptchaDiagnosticsTest(unittest.TestCase):
         messages = []
         with mock.patch.object(nine, "solve", return_value=("validate", "passed")) as solve:
             result = captcha._solve_local({}, {}, "gt", "challenge", messages.append)
+        (self.folder / "messages.json").write_text(json.dumps(messages), encoding="utf-8")
         self.assertIsNotNone(result)
         self.assertIsNone(solve.call_args.kwargs["debug_dir"])
         self.assertTrue(any("不影响识别" in message for message in messages))
@@ -154,40 +157,54 @@ class CaptchaDiagnosticsTest(unittest.TestCase):
             self.assertIsNotNone(captcha._solve_local({}, {}, "gt", "outer", None))
         self.assertEqual(len(list(self.root.glob("session-*/summary.json"))), 1)
 
-    def test_timeout_then_image_errors_matches_historical_pattern(self) -> None:
-        """复现前三次等待超时、后两次图片解码失败；不据此猜测实际图片内容。"""
+    def test_timeout_returns_to_outer_refresh_after_one_attempt(self) -> None:
+        """本题超时不重复点击旧图片，交给外层重新申请。"""
         picture = Image.new("RGB", (344, 384), "white")
         meta = {
             "imgSrc": "https://example.invalid/fake-image",
             "items": [{"x": 0, "y": 0, "w": 10, "h": 10}] * 9,
             "confirm": {"x": 0, "y": 0, "w": 10, "h": 10},
         }
-        page = mock.Mock()
-        page.evaluate.side_effect = lambda script: json.dumps(meta) if script == nine.PANEL_JS else 1
+        class FakePage:
+            def evaluate(self, script):
+                if script == nine.PANEL_JS:
+                    return json.dumps(meta)
+                if script.startswith("window.__gt.status"):
+                    return None
+                return 1
 
-        def wait_for(script, **kwargs):
-            if kwargs.get("timeout") == 12:
-                raise TimeoutError("fake callback timeout")
-            return True
+            def wait_for(self, script, **kwargs):
+                if "JSON.stringify(window.__gt)" in script:
+                    raise TimeoutError("fake callback timeout")
+                return True
 
-        page.wait_for.side_effect = wait_for
+            def evaluate_async(self, script, **kwargs):
+                stream = io.BytesIO()
+                Image.new("RGB", (344, 384), "white").save(stream, format="PNG")
+                return base64.b64encode(stream.getvalue()).decode("ascii")
+
+            def click(self, *args):
+                return None
+
+        page = FakePage()
         browser = mock.Mock()
         browser.start.return_value = page
-        matcher = mock.Mock()
-        matcher.pick.return_value = ([0], [0.8] * 9)
+        class FakeMatcher:
+            def pick(self, icon, tiles):
+                return [0], [0.8] * 9
+
+        matcher = FakeMatcher()
         messages = []
-        error = RuntimeError("九宫格图片获取失败: cannot identify image file <fake BytesIO>")
         with mock.patch.object(captcha, "_local_matcher", return_value=matcher), \
              mock.patch.object(nine, "Browser", return_value=browser), \
-             mock.patch.object(nine.time, "sleep"), \
-             mock.patch.object(nine, "fetch_image", side_effect=[picture, picture, picture, error, error]):
+             mock.patch.object(nine.time, "sleep"):
             result = captcha._solve_local({}, {}, "gt", "challenge", messages.append)
         self.assertIsNone(result)
         self.assertFalse(any("答案被拒绝" in message for message in messages))
-        self.assertEqual(sum("12 秒" in message for message in messages), 3)
+        self.assertEqual(sum("12 秒" in message for message in messages), 1)
         summary = json.loads(next(self.root.glob("session-*/summary.json")).read_text(encoding="utf-8"))
-        self.assertEqual(summary["counts"]["callback_timeout"], 3)
-        self.assertEqual(summary["counts"]["image_fetch_error"], 2)
+        self.assertEqual(summary["counts"]["callback_timeout"], 1)
+        self.assertEqual(summary["counts"]["image_fetch_error"], 0)
         self.assertEqual(summary["status"], "failed")
         browser.close.assert_called_once()
 

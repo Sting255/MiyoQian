@@ -16,6 +16,12 @@ $ErrorActionPreference = 'Stop'
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $projectDir = Split-Path -Parent $scriptDir
 $uvBin = Join-Path $env:USERPROFILE '.local\bin\uv.exe'
+$stopFile = Join-Path $projectDir 'STOP'
+
+if (Test-Path -LiteralPath $stopFile) {
+    Write-Host '[start-miyoqian] STOP file present; automatic launch is disabled'
+    exit 0
+}
 
 # Decode/encode console text as UTF-8 so the child's output is not mangled by the
 # console code page (a GBK console turns UTF-8 log lines into mojibake).
@@ -155,6 +161,10 @@ if (Test-ServiceUp) {
 # next logon.
 while ($true) {
     Start-Sleep -Seconds 60
+    if (Test-Path -LiteralPath $stopFile) {
+        Write-Host '[start-miyoqian] STOP file present; watchdog exiting'
+        exit 0
+    }
     if (-not (Test-ServiceUp)) {
         Write-Host "[start-miyoqian] watchdog: service down, relaunching main.py"
         Set-Location $projectDir

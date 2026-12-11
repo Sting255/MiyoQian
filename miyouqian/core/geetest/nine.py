@@ -304,6 +304,31 @@ def fetch_image(url: str, attempts: int = 3) -> Image.Image:
     raise RuntimeError(f"九宫格图片获取失败: {last_error}")
 
 
+def fetch_browser_image(page: Any, url: str) -> Image.Image:
+    """复用已加载极验图片的浏览器上下文，避免独立代理连接慢发。"""
+    script = """
+(async function(){
+  try {
+    const response = await fetch(%s, {credentials: 'omit', signal: AbortSignal.timeout(8000)});
+    if (!response.ok) return null;
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    let binary = '';
+    for (const byte of bytes) binary += String.fromCharCode(byte);
+    return btoa(binary);
+  } catch (error) { return null; }
+})()
+""" % json.dumps(url)
+    try:
+        payload = page.evaluate_async(script, timeout=15)
+        if payload:
+            import base64
+
+            return Image.open(io.BytesIO(base64.b64decode(payload))).convert("RGB")
+    except Exception:
+        pass
+    raise RuntimeError("浏览器内九宫格图片获取失败或超时")
+
+
 def reset_debug_dir(folder: str | pathlib.Path) -> pathlib.Path:
     """清掉上一次识别失败留下的现场文件（grid/icon/json）。
 
@@ -382,6 +407,51 @@ def solve(
         if emit:
             emit(message)
 
+    started = time.monotonic()
+    diagnostic_sequence = 0
+
+    def diagnostic(event: str, **details: Any) -> None:
+        nonlocal diagnostic_sequence
+        log(f"诊断 {event}：{time.monotonic() - started:.2f}s {details}")
+        if not debug_dir:
+            return
+        nonlocal_diagnostic = {
+            "sequence": diagnostic_sequence,
+            "event": event,
+            "elapsed": round(time.monotonic() - started, 3),
+            **details,
+        }
+        diagnostic_sequence += 1
+        try:
+            with (pathlib.Path(debug_dir) / "diagnostics.jsonl").open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(nonlocal_diagnostic, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
+
+    def save_page_state(attempt: int, stage: str) -> None:
+        try:
+            state = page.evaluate(
+                "JSON.stringify({gt:{status:window.__gt.status,message:window.__gt.message,"
+                "has_result:!!window.__gt.result},selected:Array.from(document.querySelectorAll("
+                "'.geetest_item_wrap')).map(function(el,index){return {cell:index+1,"
+                "classes:el.className,selected:el.querySelector('.geetest_item')?.className||''};}),"
+                "panel:!!document.querySelector('.geetest_item_img'),"
+                "text:(document.querySelector('.geetest_panel')?.innerText||'').slice(0,200)})"
+            )
+            diagnostic(f"{stage}_state", attempt=attempt, state=json.loads(state or "{}"))
+            if debug_dir:
+                page.screenshot(pathlib.Path(debug_dir) / f"attempt{attempt}-{stage}.png")
+            if hasattr(page, "drain_diagnostics"):
+                for item in page.drain_diagnostics():
+                    diagnostic("network", attempt=attempt, **item)
+                    if item.get("path", "").endswith("ajax.php"):
+                        try:
+                            diagnostic("network_body", attempt=attempt, **page.response_body_diagnostics(item["request_id"]))
+                        except Exception as exc:
+                            diagnostic("network_body_error", attempt=attempt, error=str(exc))
+        except Exception as exc:
+            diagnostic(f"{stage}_diagnostic_error", attempt=attempt, error=str(exc))
+
     def has_panel() -> bool:
         return bool(page.evaluate("document.querySelector('.geetest_item_img') ? 1 : 0"))
 
@@ -411,13 +481,20 @@ def solve(
     browser = Browser(headless=headless)
     try:
         page = browser.start()
+        if hasattr(page, "enable_network_diagnostics"):
+            page.enable_network_diagnostics()
+        log("浏览器已启动")
         browser.open_harness(gt, challenge)
+        log("验证页面已加载")
         page.wait_for("window.__gt && window.__gt.status === 'ready'", timeout=35)
         log("验证码组件已就绪")
 
         for attempt in range(1, max_attempts + 1):
             try:
-                open_panel(refresh=attempt > 1)
+                if attempt > 1:
+                    raise RuntimeError("本题未通过，交给外层重新获取验证码")
+                else:
+                    open_panel(refresh=False)
                 time.sleep(1.2)
 
                 raw = page.evaluate(PANEL_JS)
@@ -425,11 +502,18 @@ def solve(
                     log(f"第 {attempt} 次未取到九宫格结构")
                     continue
                 meta = json.loads(raw)
-                picture = fetch_image(str(meta.get("imgSrc") or ""))
+                log("面板结构已读取，正在浏览器内取图")
+                picture = fetch_browser_image(page, str(meta.get("imgSrc") or ""))
+                log("九宫格图片已读取，开始分类")
                 icon, tiles = split_composite(picture)
 
-                selected, scores = matcher.pick(icon, tiles)
-                log("相似度：" + " ".join(f"{score:.3f}" for score in scores))
+                if hasattr(matcher, "pick_composite"):
+                    selected, scores = matcher.pick_composite(picture)
+                else:
+                    selected, scores = matcher.pick(icon, tiles)
+                if not selected:
+                    raise RuntimeError("未识别出可信目标格，放弃本题")
+                log("类别置信度：" + " ".join(f"{score:.3f}" for score in scores))
                 log(
                     "识别结果：格子 "
                     + "、".join(str(index + 1) for index in selected)
@@ -440,10 +524,25 @@ def solve(
 
                 for index in selected:
                     box = meta["items"][index]
+                    diagnostic("click", attempt=attempt, cell=index + 1)
                     page.click(box["x"] + box["w"] / 2, box["y"] + box["h"] / 2)
                 time.sleep(0.5)
-                confirm = meta["confirm"]
-                page.click(confirm["x"] + confirm["w"] / 2, confirm["y"] + confirm["h"] / 2)
+                state = page.wait_for(
+                    "window.__gt.status === 'success' ? JSON.stringify(window.__gt) : null",
+                    timeout=1.5,
+                ) if page.evaluate("window.__gt.status === 'success'") else None
+                if state:
+                    result = json.loads(state).get("result") or {}
+                    validate = str(result.get("geetest_validate") or "")
+                    if validate:
+                        diagnostic("success", attempt=attempt)
+                        return validate, str(result.get("geetest_challenge") or challenge)
+                if not state:
+                    save_page_state(attempt, "selected")
+                    confirm = meta["confirm"]
+                    diagnostic("confirm", attempt=attempt)
+                    page.click(confirm["x"] + confirm["w"] / 2, confirm["y"] + confirm["h"] / 2)
+                    save_page_state(attempt, "submitted")
 
                 try:
                     state = page.wait_for(
@@ -462,8 +561,12 @@ def solve(
                     log(f"第 {attempt} 次点选未通过：{payload.get('message') or '答案错误'}")
                 else:
                     log(f"第 {attempt} 次点选未通过：答案被拒绝")
+                save_page_state(attempt, "result")
+                raise RuntimeError("本题未通过，交给外层重新获取验证码")
             except Exception as exc:
                 log(f"第 {attempt} 次尝试异常：{exc}")
+                if "图片获取失败" in str(exc):
+                    break
             page.evaluate("window.__gt.status = 'ready'; window.__gt.result = null;")
         raise RuntimeError("九宫格验证码多次尝试未通过")
     finally:

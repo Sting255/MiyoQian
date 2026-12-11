@@ -88,7 +88,10 @@ _DEBUG_KEEP_SESSIONS = 20
 _DEBUG_MAX_AGE_SECONDS = 7 * 24 * 60 * 60
 _DEBUG_KIND = "miyouqian.captcha-debug"
 _DEBUG_SESSION_NAME = re.compile(r"session-\d{8}T\d{12}Z-[0-9a-f]{12}\Z")
-_DEBUG_ARTIFACT_NAME = re.compile(r"attempt\d+-\d{6}(?:-grid\.png|-icon\.png|\.json)\Z")
+_DEBUG_ARTIFACT_NAME = re.compile(
+    r"(?:attempt\d+-\d{6}(?:-grid\.png|-icon\.png|\.json)"
+    r"|attempt\d+-(?:selected|submitted|result)\.png|diagnostics\.jsonl)\Z"
+)
 
 
 def _solve_local(
@@ -271,12 +274,25 @@ def _prune_debug_sessions(root: pathlib.Path) -> None:
 
 def _local_matcher(channel: dict[str, Any], emit: Callable[[str], None] | None) -> Any:
     global _LOCAL_MATCHER
-    # 加锁：模型约 139MB，万一两个任务重叠，没锁会各加载一份白吃内存
+    # 加锁：避免重叠任务重复加载模型。
     with _MATCHER_LOCK:
         if _LOCAL_MATCHER is None:
             from .geetest import nine
 
             model_path = str(channel.get("model_path") or "").strip() or nine.model_path()
+            custom_model = str(channel.get("model_path") or "").strip()
+            if not custom_model:
+                from .geetest import classifier
+
+                try:
+                    path = classifier.ensure_model(emit=emit)
+                    if emit:
+                        emit("正在加载极验九宫格专用分类模型")
+                    _LOCAL_MATCHER = classifier.TileClassifier(path)
+                    return _LOCAL_MATCHER
+                except Exception as exc:
+                    if emit:
+                        emit(f"专用分类模型不可用，回退通用视觉模型: {exc}")
             path = nine.ensure_model(model_path, emit=emit)
             if emit:
                 emit("正在加载本地识别模型")
@@ -285,11 +301,7 @@ def _local_matcher(channel: dict[str, Any], emit: Callable[[str], None] | None) 
 
 
 def release_matcher() -> None:
-    """释放常驻的视觉识别模型，把内存还给系统。
-
-    模型常驻约 139MB，而加载只要约 0.5 秒，所以任务跑完就放掉更划算；
-    下次再遇到验证码会自动重新加载。
-    """
+    """释放常驻的视觉识别模型，下次遇到验证码时按需重新加载。"""
     global _LOCAL_MATCHER
     with _MATCHER_LOCK:
         if _LOCAL_MATCHER is None:

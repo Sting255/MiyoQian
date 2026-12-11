@@ -309,7 +309,7 @@ class WebApp:
         """停止正在执行的任务。"""
         if not self.scheduler.stop_run():
             return False
-        self.log("已发送停止指令，正在中断当前任务", "scheduler")
+        self.log("收到网页停止请求，正在中断当前任务", "scheduler")
         return True
 
     def test_push_channels(self) -> str:

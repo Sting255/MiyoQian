@@ -15,6 +15,7 @@ import json
 import os
 import pathlib
 import random
+import re
 import shutil
 import socket
 import subprocess
@@ -82,6 +83,52 @@ class CdpPage:
     def __init__(self, ws_url: str, timeout: float = 30.0) -> None:
         self.ws = websocket.create_connection(ws_url, timeout=timeout)
         self._next_id = 0
+        self._events: list[dict[str, Any]] = []
+
+    def enable_network_diagnostics(self) -> None:
+        self._events.clear()
+        self.call("Network.enable")
+
+    def drain_diagnostics(self) -> list[dict[str, Any]]:
+        events, self._events = self._events, []
+        diagnostics = []
+        for event in events:
+            if event.get("method") != "Network.responseReceived":
+                continue
+            params = event.get("params") or {}
+            response = params.get("response") or {}
+            url = str(response.get("url") or "")
+            if "geetest" not in url and "geevisit" not in url:
+                continue
+            diagnostics.append({
+                "event": "response",
+                "request_id": params.get("requestId"),
+                "status": response.get("status"),
+                "mime": response.get("mimeType"),
+                "host": urllib.parse.urlsplit(url).hostname,
+                "path": urllib.parse.urlsplit(url).path,
+            })
+        return diagnostics
+
+    def response_body_diagnostics(self, request_id: str) -> dict[str, Any]:
+        try:
+            result = self.call("Network.getResponseBody", requestId=request_id)
+            body = result.get("body") or ""
+            if result.get("base64Encoded"):
+                return {"event": "body", "encoding": "base64", "length": len(body)}
+            match = re.search(r"\((\{.*\})\)", body, re.DOTALL)
+            payload = json.loads(match.group(1) if match else body)
+            data = payload.get("data") if isinstance(payload, dict) else {}
+            return {
+                "event": "body",
+                "request_id": request_id,
+                "status": payload.get("status") if isinstance(payload, dict) else None,
+                "success": payload.get("success") if isinstance(payload, dict) else None,
+                "result": data.get("result") if isinstance(data, dict) else None,
+                "has_validate": bool(data.get("validate")) if isinstance(data, dict) else False,
+            }
+        except Exception as exc:
+            return {"event": "body", "request_id": request_id, "error": type(exc).__name__}
 
     def call(self, method: str, **params: Any) -> dict[str, Any]:
         self._next_id += 1
@@ -90,6 +137,8 @@ class CdpPage:
         while True:
             data = json.loads(self.ws.recv())
             if data.get("id") != message_id:
+                if data.get("method"):
+                    self._events.append(data)
                 continue
             if "error" in data:
                 raise RuntimeError(f"CDP {method} 失败: {data['error']}")
@@ -112,6 +161,13 @@ class CdpPage:
         if result.get("exceptionDetails"):
             raise RuntimeError(f"页面脚本异常: {result['exceptionDetails']}")
         return outcome.get("value")
+
+    def evaluate_async(self, expression: str, timeout: float = 15.0) -> Any:
+        self.ws.settimeout(timeout)
+        try:
+            return self.evaluate(expression)
+        finally:
+            self.ws.settimeout(30.0)
 
     def wait_for(self, expression: str, timeout: float = 30.0, interval: float = 0.4) -> Any:
         deadline = time.time() + timeout

@@ -83,7 +83,7 @@ captcha:
       enable: false
       headless: true     # false = 显示浏览器窗口，便于排查
       max_attempts: 5    # 单次验证码最多尝试次数
-      model_path: ""     # 留空则用 data/models/clip_vision_quant.onnx
+      model_path: ""     # 留空用极验专用分类模型；填写路径则使用 CLIP 模型
     # 打码狗：按次计费，填 userkey 即可
     - provider: damagou
       enable: false

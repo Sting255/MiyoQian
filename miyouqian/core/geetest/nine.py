@@ -443,10 +443,21 @@ def solve(
                 page.screenshot(pathlib.Path(debug_dir) / f"attempt{attempt}-{stage}.png")
             if hasattr(page, "drain_diagnostics"):
                 for item in page.drain_diagnostics():
-                    diagnostic("network", attempt=attempt, **item)
+                    # item 自带 event 键，直接展开会和 diagnostic 的位置参数撞名，
+                    # 导致网络诊断一条都写不进 diagnostics.jsonl。
+                    diagnostic(
+                        "network",
+                        attempt=attempt,
+                        **{key: value for key, value in item.items() if key != "event"},
+                    )
                     if item.get("path", "").endswith("ajax.php"):
                         try:
-                            diagnostic("network_body", attempt=attempt, **page.response_body_diagnostics(item["request_id"]))
+                            body = page.response_body_diagnostics(item["request_id"])
+                            diagnostic(
+                                "network_body",
+                                attempt=attempt,
+                                **{key: value for key, value in body.items() if key != "event"},
+                            )
                         except Exception as exc:
                             diagnostic("network_body_error", attempt=attempt, error=str(exc))
         except Exception as exc:
@@ -491,10 +502,12 @@ def solve(
 
         for attempt in range(1, max_attempts + 1):
             try:
+                # 同一道题只点一次：不过就让外层重新申请 challenge。
+                # 反复点同一张图只会重复拿到「拼图已过期」，还会把日志灌满
+                # 「第 N 次尝试异常」的假重试。
                 if attempt > 1:
-                    raise RuntimeError("本题未通过，交给外层重新获取验证码")
-                else:
-                    open_panel(refresh=False)
+                    break
+                open_panel(refresh=False)
                 time.sleep(1.2)
 
                 raw = page.evaluate(PANEL_JS)

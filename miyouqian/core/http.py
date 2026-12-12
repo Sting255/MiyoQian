@@ -24,6 +24,17 @@ def _safe_url(url: str) -> str:
         return "[无效接口地址]"
 
 
+# 绑到 IPv4 出口，让 httpx 只用 A 记录连出去。
+#
+# 米游社的 bbs-api.miyoushe.com 同时有 AAAA 和 A 记录，且 AAAA 排在前面。
+# socket.create_connection 按返回顺序逐个地址尝试，前面的 IPv6 不通就一个个等超时；
+# 再叠上 retries=3 和 30 秒超时，一次请求能白等 126 秒才落到可用的 IPv4 上
+# （2026-12-12 的日志里，米游币任务的每个请求都是这么卡满 129~133 秒的）。
+#
+# 代价是放弃 IPv6：这些接口本来就都能走 IPv4，丢掉 IPv6 不影响可用性。
+IPV4_SOURCE_ADDRESS = "0.0.0.0"
+
+
 # 签到路径专用的「模拟真人」抖动范围（秒）：每次请求前随机等待，
 # 让多账号签到看起来更像人在手动操作。
 DEFAULT_JITTER_RANGE: tuple[float, float] = (3.0, 7.0)
@@ -45,12 +56,17 @@ class ApiClient:
         self,
         timeout: float = 30.0,
         jitter_range: tuple[float, float] | None = DEFAULT_JITTER_RANGE,
+        force_ipv4: bool = True,
     ) -> None:
         # 每次 HTTP 请求前的随机抖动（秒），模拟真人操作节奏
         # 传 None 或 (0, 0) 可禁用
         # 默认 (3, 7)：平均 5 秒，让签到操作看起来更像人在手动操作
         self.jitter_range = jitter_range
-        transport = httpx.HTTPTransport(retries=3)
+        self.force_ipv4 = force_ipv4
+        transport_kwargs: dict[str, Any] = {"retries": 3}
+        if force_ipv4:
+            transport_kwargs["local_address"] = IPV4_SOURCE_ADDRESS
+        transport = httpx.HTTPTransport(**transport_kwargs)
         self._client = httpx.Client(
             timeout=timeout,
             transport=transport,

@@ -13,6 +13,10 @@ from ..auth.login import refresh_cookie_token
 from ..core import captcha, cookies, crypto
 from ..core.http import ApiClient
 
+# 从申请 challenge 到提交校验的时限（秒）。
+# 健康路径实测约 25~30 秒；超过这个数提交上去也只会拿到「拼图已过期」。
+CAPTCHA_CHALLENGE_BUDGET_SECONDS = 60.0
+
 
 class BbsTasks:
     def __init__(
@@ -397,9 +401,10 @@ class BbsTasks:
     def _pass_bbs_captcha(self, messages: list[str], scene: str, attempt: int, max_retries: int) -> str:
         provider = captcha.active_provider_label(self.config)
         self._add(messages, f"{scene}触发验证码，正在调用{provider}({attempt}/{max_retries})")
-        create_started = time.monotonic()
+        # 计时从发起初始化开始：challenge 的寿命算的是「申请到提交」，不是拿到响应之后。
+        requested_at = time.monotonic()
         create_data = self.client.get_json(c.BBS_CREATE_VERIFICATION_URL, headers=self._headers())
-        self._add(messages, f"{scene}验证码初始化完成，耗时 {time.monotonic() - create_started:.1f} 秒")
+        self._add(messages, f"{scene}验证码初始化完成，耗时 {time.monotonic() - requested_at:.1f} 秒")
         if create_data.get("retcode") != 0:
             self._add(messages, f"{scene}验证码初始化失败: {create_data.get('message')}")
             return ""
@@ -420,6 +425,17 @@ class BbsTasks:
         )
         if not solution:
             self._add(messages, f"{scene}验证码识别失败，准备重新获取验证码")
+            return ""
+        # challenge 只活几分钟：健康路径从申请到提交约 25~30 秒，
+        # 超过 60 秒再提交必然只换来一句「拼图已过期」，白等一轮接口超时。
+        # 宁可立刻重新申请，也不在必然过期的 challenge 上耗时间。
+        waited = time.monotonic() - requested_at
+        if waited > CAPTCHA_CHALLENGE_BUDGET_SECONDS:
+            self._add(
+                messages,
+                f"{scene}验证码耗时 {waited:.1f} 秒，已超过 {CAPTCHA_CHALLENGE_BUDGET_SECONDS} 秒，"
+                "challenge 必然过期，直接重新获取验证码",
+            )
             return ""
         verify_started = time.monotonic()
         verify_data = self.client.post_json(

@@ -68,3 +68,43 @@
 - `node tests/captcha_harness.test.mjs`：4 项通过。
 - `node --check miyouqian/webui/app.js`、`git diff --check`：通过。
 - `git diff --exit-code -- miyouqian/core/geetest/nine.py`：无改动。
+
+## 2026-12-12 米游币请求卡满 130 秒导致 challenge 必过期
+
+这一轮的现象不是识别不准，而是**每个米游社请求都要等 129~133 秒才返回**，等拿到响应时验证码 challenge 早已过期。
+
+### 日志能够确认的事实
+
+当天米游币任务共发起 12 次验证码，0 次走通；其中 8 次是识别成功但校验接口返回「拼图已过期，请重试」。
+
+耗时分布呈两极：20 条耗时记录里，5 条在 3.2~4.5 秒，其余 15 条全部落在 129.4~133.3 秒，中间没有任何一条。网络抖动不会呈现这种分布。
+
+游戏社区签到全程正常，8 个角色全部成功。失败全部集中在 `bbs-api.miyoushe.com` 上，包括获取任务状态、签到 POST、创建验证码和校验验证码四类请求。
+
+### 已坐实的根因
+
+`bbs-api.miyoushe.com` 解析出 18 个地址：6 个 AAAA（IPv6）排在前面，12 个 A（IPv4）排在后面。`socket.create_connection` 按返回顺序逐个尝试，前面的 IPv6 不通就逐个等超时，叠加 `retries=3` 和 30 秒超时后，一次请求要白等约 126 秒才落到可用的 IPv4 上；再加上默认 3~7 秒的请求前抖动，正好是日志里的 129~133 秒。
+
+决定性验证：在 `getaddrinfo` 返回值前插入 6 个不可达的 IPv6 地址，用项目自己的 `ApiClient` 请求该域名，耗时 126.4 秒且最终 `retcode=0`——请求其实是成功的，只是路上白等了两分钟。对照组给 transport 传 `local_address` 绑 IPv4 出口后，同一场景 0.4 秒返回。
+
+正常路径从申请 challenge 到提交校验约 25~30 秒，130 秒后提交必然已过期。
+
+### 本轮已实施的修复
+
+- `core/http.py`：`ApiClient` 默认给 transport 传 `local_address`，绑 IPv4 出口绕开不通的 AAAA；新增 `force_ipv4` 开关，接口变成纯 IPv6 时可关掉回退。已确认所有目标域名都有 A 记录，且 IPv6 字面量在绑 IPv4 后是立即失败而非继续等待。
+- `core/geetest/nine.py`：网络诊断事件展开前过滤自带的 `event` 键。此前它与 `diagnostic()` 的位置参数撞名，每次都抛 `TypeError`，导致 `diagnostics.jsonl` 里一条网络事件都没有，排查耗时只能靠日志时间戳反推。修复后单次识别可写入二十余条网络事件。
+- `core/geetest/nine.py`：同一道题只点一次，不过就交给外层重新申请 challenge。此前 `max_attempts=5` 时第 2~5 次直接 `raise`，只为打一行日志，实际只跑 1 次。
+- `tasks/bbs.py`：从申请 challenge 起算，超过 60 秒就不再提交校验，直接重新申请，不在必然过期的 challenge 上白等一轮接口超时。
+
+### 仍需留意
+
+诊断修复后可以看到：部分失败轮次里极验 `ajax.php` 返回 `status=success` 但 `has_validate=False`，即服务端判定通过却没回传验证结果，代码按失败处理。这是与本次根因无关的独立问题，尚未处理。
+
+### 上线与验证边界
+
+修复后用真实链路验证：两个账号的米游币任务均「成功 2，失败 0」，单个请求耗时从 129~133 秒降到 3~7 秒；其中一轮完整走了验证码链路，从触发到签到成功共 24 秒。
+
+本轮验证结果（2026-12-12）：
+
+- `uv run python -m pytest tests -q`：396 项通过，111 个子测试通过。
+- 根因复现与对照组耗时均在真实网络下测得；未读取或输出账号、UID、凭证、challenge、validate、设备指纹或验证码现场数据。

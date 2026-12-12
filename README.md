@@ -231,7 +231,7 @@ uv run python main.py serve --port 5891
 - **Web 控制台打不开？** 看终端打印的实际地址；端口不可用会自动换。要是日志报 `[WinError 10013]`，那是**端口被系统保留**（开了 Hyper-V / WSL 常见，重启后保留区间还会变），见 [docs/faq.md](docs/faq.md#web-控制台打不开怎么办)。
 - **自动调度没执行？** 程序必须一直运行（见[保持运行](#保持运行)），并且「每日调度」里要勾选启用。
 - **遇到验证码？** 见 [docs/configuration.md](docs/configuration.md) 里的验证码一节（本地识别免费，打码狗付费，二选一）。
-- **米游币任务失败，游戏签到正常？** 米游币更容易触发风控，属正常，低频使用。
+- **米游币任务失败，游戏签到正常？** 先看日志里「耗时」那几行：单个请求要是卡到 100 秒以上才返回，多半是网络层在等不可达的 IPv6 地址（米游社域名把 AAAA 记录排在 A 记录前面），不是风控。v0.1.2 起签到请求默认走 IPv4，这种情况应该不再出现；确认一下用的版本。验证码识别失败则另当别论，见 [docs/captcha-troubleshooting.md](docs/captcha-troubleshooting.md)。
 - 更多问答见 **[docs/faq.md](docs/faq.md)**。
 
 ## 其它运行方式

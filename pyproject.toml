@@ -15,3 +15,29 @@ dependencies = [
     "onnxruntime>=1.17",
     "websocket-client>=1.6",
 ]
+
+# 显式限定只打包 miyouqian：flat-layout 下 setuptools 会自动发现顶层目录，
+# 把 data/（登录凭证）、logs/（含 UID 的签到日志）、docker/ 一并当成包，
+# 那样打出来的发行版会带上隐私数据。绝不依赖自动发现。
+[tool.setuptools]
+packages = [
+    "miyouqian",
+    "miyouqian.auth",
+    "miyouqian.core",
+    "miyouqian.core.geetest",
+    "miyouqian.service",
+    "miyouqian.tasks",
+]
+
+# 运行期按文件路径读取的非 .py 资源必须随包带上，否则装完无法运行：
+# webui/ 与 templates/ 没有 __init__.py，不是包，只能靠 package-data 收进来。
+[tool.setuptools.package-data]
+miyouqian = [
+    "core/geetest/harness.html",
+    "core/geetest/icon_templates.npz",
+    "templates/push/*",
+    "webui/*.html",
+    "webui/*.css",
+    "webui/*.js",
+    "webui/assets/*",
+]

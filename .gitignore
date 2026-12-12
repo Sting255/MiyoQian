@@ -3,6 +3,10 @@ __pycache__/
 .venv/
 .idea/
 venv/
+# 构建产物：uv build / setuptools 会在仓库里生成这些目录
+build/
+dist/
+*.egg-info/
 config.yaml
 qrcode.png
 *.log

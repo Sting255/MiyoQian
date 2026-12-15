@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import argparse
+import getpass
 import hashlib
+import json
 import pathlib
 import sys
 
@@ -12,11 +14,13 @@ from . import __version__
 from .auth import webcookie
 from .auth.login import QRLogin, print_qrcode
 from .core.config import (
+    SENSITIVE_ACCOUNT_FIELDS,
     create_config,
     credentials_path,
+    edit_config,
+    find_account,
     load_config,
     log_path,
-    save_config,
     upsert_account,
 )
 from .core.http import ApiClient
@@ -50,6 +54,12 @@ def build_parser() -> argparse.ArgumentParser:
     serve_parser.add_argument("--port", type=int, default=None, help="监听端口，默认读取配置文件")
 
     subparsers.add_parser("show", help="显示当前启用配置摘要")
+    subparsers.add_parser("web-password", help="在服务器本机设置或重置控制台访问密码")
+    subparsers.add_parser("backup", help="创建包含凭证和执行记录的本机私密备份")
+    check = subparsers.add_parser("backup-check", help="只读核验备份并显示摘要")
+    check.add_argument("identifier", help="备份编号")
+    restore = subparsers.add_parser("restore-copy", help="恢复到独立目录，暂停所有自动任务")
+    restore.add_argument("identifier", help="备份编号")
     return parser
 
 
@@ -68,6 +78,27 @@ def main(argv: list[str] | None = None) -> int:
             return command_serve(config_path, args.host, args.port)
         if args.command == "show":
             return command_show(config_path)
+        if args.command == "web-password":
+            return command_web_password(config_path)
+        if args.command in {"backup", "backup-check", "restore-copy"}:
+            from .core import backup
+
+            try:
+                if args.command == "backup":
+                    print(f"本机私密备份已创建，编号 {backup.create(config_path)}")
+                else:
+                    report = backup.inspect(config_path, args.identifier, restore=args.command == "restore-copy")
+                    print(json.dumps(report, ensure_ascii=False, indent=2))
+                    if report["pending_plan_sync"]:
+                        print("存在已核对但待同步的订单，请在控制台重试同步计划。", file=sys.stderr)
+                    if report["additional_exchanges"] or report["pending_exchanges"] or not report["local_exchange_history_found"]:
+                        print("请核对原平台订单与扣币记录后再启用兑换。", file=sys.stderr)
+            except backup.BackupError:
+                raise
+            except Exception:
+                print("[错误] 备份操作失败，请检查文件格式、目录权限、可用空间和数据完整性。", file=sys.stderr)
+                return 1
+            return 0
     except Exception as exc:
         print(f"[错误] {exc}", file=sys.stderr)
         return 1
@@ -81,8 +112,26 @@ def command_init(config_path: pathlib.Path, force: bool) -> int:
     return 0
 
 
+def command_web_password(config_path: pathlib.Path) -> int:
+    from .service.web import hash_password
+
+    password = getpass.getpass("新的控制台访问密码（至少 4 位）: ")
+    if len(password.strip()) < 4:
+        raise ValueError("密码长度至少 4 位")
+    if password != getpass.getpass("再次输入密码: "):
+        raise ValueError("两次输入的密码不一致")
+    with edit_config(config_path, initialize=True) as config:
+        config["web"]["password"] = hash_password(password)
+    print("控制台访问密码已保存，已有会话将在下一次请求时失效。")
+    return 0
+
+
 def command_login(config_path: pathlib.Path, account_name: str, timeout: int, save_image: bool) -> int:
+    new_config = not config_path.exists()
     config = load_config(config_path)
+    original = None
+    if any(account.get("name") == account_name for account in config.get("accounts", [])):
+        original = find_account(config, account_name)
     device = config["device"]
     image_path = config_path.parent / "qrcode.png" if save_image else None
     with ApiClient() as client:
@@ -98,9 +147,31 @@ def command_login(config_path: pathlib.Path, account_name: str, timeout: int, sa
         web = webcookie.fetch_web_cookies(scan["stuid"], scan["stoken"], scan["mid"], device)
         account_data = {**scan, "ltoken": web["ltoken_v2"], "cookie_token": web["cookie_token_v2"],
                         "cookie": webcookie.build_cookie_header(web, scan["stuid"], scan["mid"])}
-    upsert_account(config, account_name, account_data)
-    save_config(config_path, config)
-    print(f"账号 {account_name} 凭证已写入: {credentials_path(config_path, config).resolve()}")
+    if not str(account_data.get("stuid") or "").strip():
+        raise ValueError("登录结果缺少 UID")
+    with edit_config(config_path, initialize=new_config) as current:
+        if new_config and not config_path.exists():
+            current["device"] = device
+        accounts = current.get("accounts") or []
+        if original is None:
+            if any(account.get("name") == account_name for account in accounts):
+                raise ValueError("同名账号已在登录期间添加，请重新登录")
+            upsert_account(current, account_name, account_data)
+        else:
+            matches = [account for account in accounts
+                       if account.get("account_id") == original.get("account_id")]
+            if len(matches) != 1:
+                raise ValueError("登录目标账号已删除或身份已变更，请重新登录")
+            target = matches[0]
+            if any(str(target.get(key) or "") != str(original.get(key) or "")
+                   for key in SENSITIVE_ACCOUNT_FIELDS):
+                raise ValueError("账号凭证已更新，请重新登录")
+            new_uid = str(account_data.get("stuid") or "").strip()
+            if not new_uid or any(account is not target and str(account.get("stuid") or "").strip() == new_uid
+                                  for account in accounts):
+                raise ValueError("登录结果 UID 缺失或已存在于其他账号")
+            target.update({key: value for key, value in account_data.items() if key in SENSITIVE_ACCOUNT_FIELDS})
+    print(f"账号 {account_name} 凭证已写入: {credentials_path(config_path, current).resolve()}")
     return 0
 
 

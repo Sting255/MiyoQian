@@ -4,7 +4,7 @@
 现在 games.py / bbs.py / cloud_games.py 里没有兜底，
 `ApiClient` 抛出的 ApiError（超时、5xx、429、非 JSON）会一路穿透
 `GameCheckin.run` → `runner._run_tasks` 的账号循环，
-于是：后续账号当天不再执行，且 runner 末尾的 save_config 永不执行
+于是：后续账号当天不再执行，且 runner 末尾的凭证保存永不执行
 （刚在 login.py 里刷新出来的 cookie_token 就丢了）。
 """
 
@@ -36,12 +36,14 @@ def _fake_client(*args: object, **kwargs: object) -> _Ctx:
 class ResilientRunnerTest(IsolatedConfigTest):
     def _run(self, behaviours: dict[str, object]):
         config = base_config()
-        config["accounts"] = [{"name": name} for name in behaviours]
+        config["accounts"] = [
+            {"name": name, "stuid": str(index), "cookie": "initial-cookie"}
+            for index, name in enumerate(behaviours, start=1)
+        ]
         self.write_config(config)
         loaded = load_config(self.config_path)
 
         attempted: list[str] = []
-        saved: list[str] = []
 
         class FakeGameCheckin:
             def __init__(self, client, config, account, emit=None):
@@ -50,6 +52,7 @@ class ResilientRunnerTest(IsolatedConfigTest):
             def run(self, only_games=None):
                 name = str(self.account.get("name"))
                 attempted.append(name)
+                self.account["cookie"] = f"refreshed-{name}"
                 outcome = behaviours[name]
                 if isinstance(outcome, Exception):
                     raise outcome
@@ -60,9 +63,9 @@ class ResilientRunnerTest(IsolatedConfigTest):
             mock.patch.object(runner, "GameCheckin", FakeGameCheckin),
             mock.patch.object(runner, "ApiClient", _fake_client),
             mock.patch.object(runner, "ensure_mainland_ip", lambda *a, **k: True),
-            mock.patch.object(runner, "save_config", lambda path, cfg: saved.append(str(path))),
         ):
             lines = runner.run_tasks(loaded, str(self.config_path))
+        saved = [account["cookie"] for account in load_config(self.config_path)["accounts"]]
         return lines, attempted, saved
 
     def test_failing_account_does_not_abort_the_rest(self) -> None:
@@ -88,7 +91,7 @@ class ResilientRunnerTest(IsolatedConfigTest):
     def test_config_is_saved_even_when_an_account_crashes(self) -> None:
         """刷新过的 cookie_token 必须落盘，不能被异常跳过。"""
         _, _, saved = self._run({"A": ApiError("boom"), "B": []})
-        self.assertTrue(saved, "run_tasks 在异常路径下没有 save_config，cookie 刷新结果会丢")
+        self.assertEqual(saved, ["refreshed-A", "refreshed-B"])
 
     def test_stop_event_still_breaks_out(self) -> None:
         """兜底不能把「手动停止」也一起吃掉。"""
@@ -97,7 +100,6 @@ class ResilientRunnerTest(IsolatedConfigTest):
         with (
             mock.patch.object(runner, "ApiClient", _fake_client),
             mock.patch.object(runner, "ensure_mainland_ip", lambda *a, **k: True),
-            mock.patch.object(runner, "save_config", lambda *a, **k: None),
         ):
             config = base_config()
             config["accounts"] = [{"name": "A"}]

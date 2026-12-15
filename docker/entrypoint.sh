@@ -27,4 +27,7 @@ fi
 chmod 700 "$CONFIG_DIR" "$CONFIG_DIR/data" "$CONFIG_DIR/logs"
 chmod 600 "$CONFIG_PATH"
 
+if [ "$1" = "serve" ]; then
+  set -- python main.py --config "$CONFIG_PATH" "$@"
+fi
 exec "$@"

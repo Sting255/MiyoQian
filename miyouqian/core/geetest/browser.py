@@ -29,6 +29,8 @@ from typing import Any
 import websocket
 from loguru import logger
 
+from .exit_proxy import InterfaceProxy, start_proxy
+
 HARNESS = pathlib.Path(__file__).with_name("harness.html")
 PROFILE_PREFIX = "myq-gt-"
 CHROME_CANDIDATES = (
@@ -251,9 +253,13 @@ class HarnessServer:
 
 
 class Browser:
-    """启动 / 关闭一个独立的浏览器实例。"""
+    """启动 / 关闭一个独立的浏览器实例。
 
-    def __init__(self, headless: bool = True, port: int | None = None) -> None:
+    `interface` 非空时，浏览器的全部网络请求都经本机出口代理从那张网卡发出，
+    使验证码看到的出口 IP 与签到请求一致（见 exit_proxy 的说明）。
+    """
+
+    def __init__(self, headless: bool = True, port: int | None = None, interface: int | None = None) -> None:
         self.headless = headless
         self.port = port or free_port()
         self.proc: subprocess.Popen | None = None
@@ -262,6 +268,7 @@ class Browser:
         self.server: HarnessServer | None = None
         self.log_path: pathlib.Path | None = None
         self._log: Any = None
+        self.proxy: InterfaceProxy | None = None
         try:
             # 顺序有讲究：先拿临时 profile，再起 harness 服务和日志文件。
             # 任何一步失败都要把已经占用的资源还回去，否则会留下
@@ -270,6 +277,7 @@ class Browser:
             self.log_path = self.profile.with_suffix(".log")
             self._log = self.log_path.open("wb")
             self.server = HarnessServer(HARNESS.parent)
+            self.proxy = start_proxy(interface)
         except Exception:
             self._cleanup_partial()
             raise
@@ -282,6 +290,12 @@ class Browser:
             except Exception:
                 pass
             self._log = None
+        if self.proxy is not None:
+            try:
+                self.proxy.close()
+            except Exception:
+                pass
+            self.proxy = None
         if self.server is not None:
             try:
                 self.server.close()
@@ -347,6 +361,12 @@ class Browser:
         ]
         if self.headless:
             command.append("--headless=new")
+        if self.proxy is not None:
+            # harness 页和 CDP 调试端口都在 127.0.0.1 上，必须显式让回环地址绕过代理。
+            # 注意不能用 `<-loopback>`：那个语法是「取消隐式回环绕过」，会把 127.0.0.1
+            # 也送进代理，harness 页面直接打不开。
+            command.append(f"--proxy-server={self.proxy.url}")
+            command.append("--proxy-bypass-list=127.0.0.1;localhost")
         command.append("about:blank")
         self.proc = subprocess.Popen(
             command,
@@ -551,6 +571,9 @@ class Browser:
         if self.server is not None:
             self.server.close()
             self.server = None
+        if self.proxy is not None:
+            self.proxy.close()
+            self.proxy = None
 
     def open_harness(self, gt: str, challenge: str) -> None:
         if self.server is None:

@@ -21,10 +21,13 @@ from miyouqian.core.config import DEFAULT_CONFIG, save_config
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 TEST_TMP_ROOT = ROOT / ".tmp-tests"
 
-# 测试里固定设备指纹，避免 normalize_config 每次随机挑机型导致断言不稳定
+# 测试里固定设备指纹，避免 normalize_config 每次随机挑机型导致断言不稳定。
+# fp_source=server：测试默认不联网，跑签到任务时不该真的去 getFp 申请指纹；
+# 「未签发时申请并落盘」由专门用例显式去掉该标记来测。
 TEST_DEVICE = {
     "id": "TEST-DEVICE-ID",
     "fp": "0123456789abc",
+    "fp_source": "server",
     "name": "Test Phone",
     "model": "TEST-0001",
 }

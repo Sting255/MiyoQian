@@ -13,6 +13,8 @@ def main_handler(event, context):
         config_path = os.environ.get("MIYOUQIAN_CONFIG") or "config.yaml"
         exit_code = main(["--config", config_path, "run"])
         print(f"====== 任务执行完毕，退出码: {exit_code} ======")
+        if exit_code:
+            raise RuntimeError(f"签到任务失败，退出码 {exit_code}")
         return None
     except Exception as e:
         print(f"====== 任务运行异常: {str(e)} ======")

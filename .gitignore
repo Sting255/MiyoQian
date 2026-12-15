@@ -18,3 +18,8 @@ logs/
 .workbuddy/
 # 本地环境变量
 .env
+*.myq-lock
+*.myq-journal
+*.myq-pending
+.myq-tmp-*
+.myq-backups/

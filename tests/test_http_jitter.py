@@ -11,6 +11,8 @@
 from __future__ import annotations
 
 import threading
+import pathlib
+import tempfile
 import unittest
 from unittest import mock
 
@@ -90,11 +92,16 @@ class HttpJitterTest(unittest.TestCase):
         app.config = base_config()
         app.lock = threading.RLock()
         app.log = lambda *a, **k: None
+        app.refresh_config = lambda: None
         app.config["accounts"] = [{"name": "A", "cookie": "c", "stuid": "1"}]
         app._send_exchange_push = lambda *a, **k: None
+        app.shop_good_detail = lambda goods_id: {"goods_id": goods_id, "price_known": True, "price": 0,
+                                                "type_known": True, "type": 0, "display_status": "online"}
 
-        plan = {"goods_id": "100", "device_fp": "fp", "account_uid": "1"}
-        with mock.patch.object(web_mod, "ShopExchange", CaptureShop):
+        plan = {"goods_id": "100", "device_fp": "fp", "account_uid": "1", "price": 0}
+        with tempfile.TemporaryDirectory(prefix="exchange-jitter-") as directory, \
+             mock.patch.object(web_mod, "ShopExchange", CaptureShop):
+            app.config_path = pathlib.Path(directory) / "config.yaml"
             web_mod.WebApp.shop_exchange_once(app, plan)
 
         self.assertIn("jitter", seen, "shop_exchange_once 没有把客户端传给 ShopExchange")
@@ -154,7 +161,7 @@ class HttpJitterTest(unittest.TestCase):
                 mock.patch("miyouqian.tasks.shop_exchange.time", clock),
                 mock.patch("miyouqian.core.http.time.sleep", side_effect=clock.sleep),
                 mock.patch.object(
-                    exchange, "exchange", lambda plan: {"ok": False, "retcode": 1, "message": "售罄"}
+                    exchange, "exchange", lambda plan: {"ok": False, "retcode": 1001, "message": "库存不足", "retryable": True}
                 ),
             ):
                 exchange.exchange_with_retry({"goods_id": "100", "device_fp": "fp"})

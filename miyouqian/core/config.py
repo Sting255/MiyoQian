@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import copy
+import math
 from collections import Counter
+from contextlib import contextmanager
 import uuid
 import pathlib
 import random
@@ -14,7 +16,7 @@ import yaml
 from loguru import logger
 
 from ..constants import BBS_FORUMS, GAMES
-from . import crypto
+from . import cookies, crypto, storage as config_storage
 
 # 落 credentials.yaml、并从 config.yaml 剥离的账号字段。
 # ltoken/cookie_token 是扫码登录返回的凭证（虽然已经拼进 cookie，仍是密码学意义上的秘密），
@@ -24,6 +26,7 @@ SUPPORTED_CLOUD_GAME_KEYS = ("genshin", "zzz")
 SUPPORTED_GAME_KEYS = tuple(GAMES)
 # 账号间等待的上限：24 小时。再长就会把后面的账号推到第二天的定时任务上。
 MAX_ACCOUNT_GAP_MINUTES = 24 * 60
+SHOP_RETRY_LIMITS = {"retry_seconds": (0, 30), "retry_interval": (0.05, 5)}
 SUPPORTED_FORUM_KEYS = tuple(str(key) for key in BBS_FORUMS)
 ACCOUNT_TASK_SECTIONS = ("features", "games", "cloud_games", "bbs")
 FEATURE_KEYS = ("game_checkin", "cloud_game_checkin", "bbs_tasks")
@@ -98,6 +101,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
     "ip_guard": {
         "enable": True,
+        "domestic_interface": None,
         "check_interval": 300,
         "max_wait": 7200,
         "notify": True,
@@ -141,21 +145,38 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "channels": [],
     },
     "shop_exchange": {
-        "enable": True,
+        "enable": False,
+        "push": False,
         "retry_seconds": 20,
         "retry_interval": 0.4,
+        "balance_reminder": 0,
         "plans": [],
     },
     "web": {
         "host": "127.0.0.1",
         "port": 5890,
         "password": "",
+        "secure_cookie": False,
     },
 }
 
 
 def load_config(path: str | pathlib.Path) -> dict[str, Any]:
-    config_path = pathlib.Path(path)
+    config_path = pathlib.Path(path).resolve()
+    with config_storage.file_lock(config_path):
+        config_storage.recover(config_path)
+        config = _load_config(config_path)
+        if config_path.exists() and config.get("accounts"):
+            raw = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+            accounts = raw.get("accounts") or []
+            if isinstance(accounts, dict):
+                accounts = [accounts]
+            if any(not account.get("account_id") for account in accounts):
+                _save_config(config_path, config)
+        return config
+
+
+def _load_config(config_path: pathlib.Path) -> dict[str, Any]:
     if not config_path.exists():
         config = copy.deepcopy(DEFAULT_CONFIG)
         normalize_config(config)
@@ -173,12 +194,64 @@ def load_config(path: str | pathlib.Path) -> dict[str, Any]:
 
 def save_config(path: str | pathlib.Path, config: dict[str, Any]) -> None:
     normalize_config(config)
-    config_path = pathlib.Path(path)
-    config_path.parent.mkdir(parents=True, exist_ok=True)
-    save_credentials(credentials_path(config_path, config), config)
-    public_config = strip_credentials(config)
-    with config_path.open("w", encoding="utf-8", newline="\n") as file:
-        yaml.safe_dump(public_config, file, allow_unicode=True, sort_keys=False)
+    config_path = pathlib.Path(path).resolve()
+    with config_storage.file_lock(config_path):
+        config_storage.recover(config_path)
+        _save_config(config_path, config)
+
+
+def _save_config(config_path: pathlib.Path, config: dict[str, Any]) -> None:
+    """调用方持有配置锁且已完成恢复，避免重复获取操作系统锁。"""
+    config_storage.commit_pair(
+        config_path, credentials_path(config_path, config),
+        yaml.safe_dump(strip_credentials(config), allow_unicode=True, sort_keys=False).encode("utf-8"),
+        yaml.safe_dump(_credential_data(config), allow_unicode=True, sort_keys=False).encode("utf-8"),
+    )
+
+
+@contextmanager
+def edit_config(path: str | pathlib.Path, *, initialize: bool = False):
+    """锁内读取和修改最新配置，异常时放弃候选，成功提交后交还调用方。"""
+    config_path = pathlib.Path(path).resolve()
+    with config_storage.file_lock(config_path):
+        config_storage.recover(config_path)
+        if not initialize and not config_path.exists():
+            raise FileNotFoundError("配置文件已不存在，请恢复配置后重试")
+        current = _load_config(config_path)
+        stored = yaml.safe_load(config_path.read_text(encoding="utf-8")) if config_path.exists() else None
+        before = copy.deepcopy(current)
+        yield current
+        normalize_config(current)
+        # 迁移生成的计划 ID、设备及默认值也要落盘，后续读取才能得到同一身份。
+        if current != before or strip_credentials(current) != stored:
+            _save_config(config_path, current)
+
+
+def persist_task_credentials(
+    path: str | pathlib.Path, initial: dict[str, Any], completed: dict[str, Any]
+) -> dict[str, Any]:
+    """只回写任务刷新的 Cookie，比较和提交始终使用同一个配置文件锁。"""
+    def unique_by_id(config: dict[str, Any]) -> dict[str, Any]:
+        accounts = {}
+        for account in config.get("accounts") or []:
+            identity = str(account.get("account_id") or "")
+            if identity:
+                accounts[identity] = account if identity not in accounts else None
+        return accounts
+
+    before, after = unique_by_id(initial), unique_by_id(completed)
+    with edit_config(path) as current:
+        for identity, account in unique_by_id(current).items():
+            old, refreshed = before.get(identity), after.get(identity)
+            if account is None or old is None or refreshed is None:
+                continue
+            if any(str(account.get(key) or "") != str(old.get(key) or "")
+                   for key in SENSITIVE_ACCOUNT_FIELDS):
+                continue
+            cookie = str(refreshed.get("cookie") or "")
+            if cookie and cookie != str(old.get("cookie") or ""):
+                account["cookie"] = cookie
+    return current
 
 
 def create_config(path: str | pathlib.Path, force: bool = False) -> pathlib.Path:
@@ -251,10 +324,24 @@ def normalize_config(config: dict[str, Any]) -> None:
     storage.setdefault("log_file", "miyouqian.log")
     cloud_games = config.setdefault("cloud_games", {})
     cloud_games["enabled"] = normalize_cloud_game_enabled(cloud_games.get("enabled", SUPPORTED_CLOUD_GAME_KEYS))
+    account_ids: set[str] = set()
     for index, account in enumerate(config["accounts"], start=1):
+        if not isinstance(account, dict):
+            raise ValueError(f"accounts[{index - 1}] 必须是账号对象")
+        identity = str(account.get("account_id") or uuid.uuid4().hex).strip()
+        if not identity or identity in account_ids:
+            raise ValueError(f"accounts[{index - 1}] 的 account_id 为空或重复")
+        account["account_id"] = identity
+        account_ids.add(identity)
         account["name"] = str(account.get("name") or "")[:10]
         for field in SENSITIVE_ACCOUNT_FIELDS:
             account.setdefault(field, "")
+        cloud = account.get("cloud_games")
+        if not isinstance(cloud, dict):
+            cloud = account["cloud_games"] = {}
+        cloud["tokens"] = normalize_cloud_game_tokens(cloud.get("tokens"))
+        if not account.get("stuid"):
+            account["stuid"] = cookies.guess_uid(str(account.get("cookie") or ""))
         normalize_account_tasks(account)
     device = config.setdefault("device", {})
     first_cookie = str(config["accounts"][0].get("cookie", "")) if config["accounts"] else ""
@@ -307,15 +394,20 @@ def normalize_shop_exchange(config: dict[str, Any]) -> None:
     if not isinstance(shop, dict):
         shop = {}
         config["shop_exchange"] = shop
-    shop["enable"] = parse_bool(shop.get("enable", True))
+    shop["enable"] = parse_bool(shop.get("enable", False))
+    for key, (minimum, maximum) in SHOP_RETRY_LIMITS.items():
+        default = DEFAULT_CONFIG["shop_exchange"][key]
+        try:
+            value = float(shop.get(key, default))
+        except (TypeError, ValueError, OverflowError):
+            value = default
+        shop[key] = min(max(value, minimum), maximum) if math.isfinite(value) else default
+    default_reminder = DEFAULT_CONFIG["shop_exchange"]["balance_reminder"]
     try:
-        shop["retry_seconds"] = max(float(shop.get("retry_seconds", 20)), 0)
-    except (TypeError, ValueError):
-        shop["retry_seconds"] = 20
-    try:
-        shop["retry_interval"] = max(float(shop.get("retry_interval", 0.4)), 0.05)
-    except (TypeError, ValueError):
-        shop["retry_interval"] = 0.4
+        reminder = int(float(shop.get("balance_reminder", default_reminder)))
+    except (TypeError, ValueError, OverflowError):
+        reminder = default_reminder
+    shop["balance_reminder"] = max(reminder, 0)
     raw_plans = shop.get("plans")
     if not isinstance(raw_plans, list):
         raw_plans = []
@@ -330,12 +422,13 @@ def normalize_shop_exchange(config: dict[str, Any]) -> None:
             account_index = 0
         try:
             exchange_at = int(float(raw.get("exchange_at") or 0))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             exchange_at = 0
         plan = {
             "plan_id": str(raw.get("plan_id") or uuid.uuid4().hex),
             "plan_version": str(raw.get("plan_version") or uuid.uuid4().hex),
             "account_uid": str(raw.get("account_uid") or "").strip(),
+            "account_id": str(raw.get("account_id") or "").strip(),
             "needs_account_confirmation": not bool(str(raw.get("account_uid") or "").strip()),
             "enable": parse_bool(raw.get("enable", True)),
             "auto": parse_bool(raw.get("auto", True)),
@@ -368,8 +461,14 @@ def normalize_shop_exchange(config: dict[str, Any]) -> None:
         seen_ids.add(plan["plan_id"])
         if plan["account_uid"]:
             matches = [i for i, account in enumerate(config.get("accounts") or [])
-                       if str(account.get("stuid") or "").strip() == plan["account_uid"]]
+                       if str(account.get("stuid") or "").strip() == plan["account_uid"]
+                       and (not plan["account_id"] or account.get("account_id") == plan["account_id"])]
             plan["account_index"] = matches[0] if len(matches) == 1 else -1
+            if len(matches) == 1 and not plan["account_id"]:
+                plan["account_id"] = config["accounts"][matches[0]]["account_id"]
+            if len(matches) != 1:
+                plan["needs_account_confirmation"] = True
+                plan["enable"] = False
         if plan["goods_id"]:
             plans.append(plan)
     shop["plans"] = plans
@@ -378,8 +477,8 @@ def normalize_shop_exchange(config: dict[str, Any]) -> None:
 def exchange_plan_signature(plan: dict[str, Any]) -> tuple[Any, ...]:
     """执行相关配置的版本边界；下标、展示文案与执行结果不影响身份。"""
     return tuple(plan.get(key) for key in (
-        "account_uid", "goods_id", "exchange_at", "enable", "auto", "device_fp",
-        "type", "game_biz", "uid", "region", "address_id",
+        "account_id", "account_uid", "goods_id", "exchange_at", "enable", "auto", "device_fp",
+        "type", "price", "game_biz", "uid", "region", "address_id",
     ))
 
 
@@ -462,11 +561,7 @@ def normalize_account_tasks(account: dict[str, Any]) -> None:
 
     features = raw.get("features")
     if isinstance(features, dict):
-        tasks["features"] = {
-            "game_checkin": parse_bool(features.get("game_checkin", True)),
-            "cloud_game_checkin": parse_bool(features.get("cloud_game_checkin", False)),
-            "bbs_tasks": parse_bool(features.get("bbs_tasks", False)),
-        }
+        tasks["features"] = {key: parse_bool(features[key]) for key in FEATURE_KEYS if key in features}
 
     games = raw.get("games")
     if isinstance(games, dict):
@@ -507,13 +602,13 @@ def account_has_tasks(account: dict[str, Any]) -> bool:
     return isinstance(tasks, dict) and any(tasks.get(section) for section in ACCOUNT_TASK_SECTIONS)
 
 
-def account_key(index: int, name: Any) -> str:
-    """账号进度键：配置里的序号 + 账号名。
-
-    名字会被截断成 10 个字符、也不校验唯一，同名账号只能靠序号区分；
-    补跑时键对不上最多导致重跑，绝不会误跳过。
-    """
-    return f"{index}|{str(name or '未命名').strip()}"
+def account_key(index: int, account: Any) -> str:
+    """已迁移账号用本地 ID，兼容直接调用者传入未持久化账号或旧名称。"""
+    if isinstance(account, dict):
+        if account.get("account_id"):
+            return f"id:{account['account_id']}"
+        account = account.get("name")
+    return f"{index}|{str(account or '未命名').strip()}"
 
 
 def account_config(config: dict[str, Any], account: dict[str, Any]) -> dict[str, Any]:
@@ -598,6 +693,11 @@ def normalize_ip_guard(config: dict[str, Any]) -> None:
         guard = {}
         config["ip_guard"] = guard
     guard["enable"] = parse_bool(guard.get("enable", True))
+    interface = guard.get("domestic_interface")
+    if interface is not None and (
+        type(interface) is not int or not 0 < interface <= 0xFFFFFFFF
+    ):
+        raise ValueError("ip_guard.domestic_interface 必须为正整数网卡编号或 null")
     try:
         interval = max(int(guard.get("check_interval") or 300), 30)
     except (TypeError, ValueError):
@@ -761,29 +861,36 @@ def validate_unique_account_uids(config: dict[str, Any]) -> None:
         seen[uid] = index
 
 
+def _account_named(accounts: list[dict[str, Any]], name: str) -> dict[str, Any] | None:
+    matches = [account for account in accounts if account.get("name") == name]
+    if len(matches) > 1:
+        raise ValueError(f"有多个账号名为 {name}，请先在控制台设置不同的名称")
+    return matches[0] if matches else None
+
+
 def find_account(config: dict[str, Any], name: str | None = None) -> dict[str, Any]:
     accounts = config.get("accounts") or []
     if not accounts:
         raise ValueError("配置中没有账号")
     if name is None:
         return accounts[0]
-    for account in accounts:
-        if account.get("name") == name:
-            return account
+    account = _account_named(accounts, name)
+    if account is not None:
+        return account
     raise ValueError(f"未找到账号: {name}")
 
 
 def upsert_account(config: dict[str, Any], name: str, data: dict[str, Any]) -> dict[str, Any]:
     accounts = config.setdefault("accounts", [])
+    existing = _account_named(accounts, name)
     new_uid = str(data.get("stuid") or "").strip()
     if new_uid:
         for account in accounts:
             if account.get("name") != name and str(account.get("stuid") or "").strip() == new_uid:
                 raise ValueError(f"UID {new_uid} 已存在，不能重复添加同一账号")
-    for account in accounts:
-        if account.get("name") == name:
-            account.update(data)
-            return account
+    if existing is not None:
+        existing.update(data)
+        return existing
     account = {"name": name, **data}
     accounts.append(account)
     return account
@@ -791,10 +898,14 @@ def upsert_account(config: dict[str, Any], name: str, data: dict[str, Any]) -> d
 
 def load_credentials(config_path: pathlib.Path, config: dict[str, Any]) -> dict[str, Any]:
     path = credentials_path(config_path, config)
-    if not path.exists():
-        return {"accounts": []}
-    with path.open("r", encoding="utf-8") as file:
-        loaded = yaml.safe_load(file) or {}
+    if path.resolve() == config_path.resolve():
+        raise ValueError("配置文件与凭证文件不能使用同一路径")
+    with config_storage.file_lock(path):
+        config_storage.check_pending(path)
+        if not path.exists():
+            return {"accounts": []}
+        with path.open("r", encoding="utf-8") as file:
+            loaded = yaml.safe_load(file) or {}
     if not isinstance(loaded, dict):
         raise ValueError(f"凭证文件格式错误: {path}")
     loaded.setdefault("accounts", [])
@@ -802,11 +913,18 @@ def load_credentials(config_path: pathlib.Path, config: dict[str, Any]) -> dict[
 
 
 def save_credentials(path: pathlib.Path, config: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    credentials = {
+    with config_storage.file_lock(path):
+        config_storage.check_pending(path)
+        config_storage.atomic_write(path, yaml.safe_dump(
+            _credential_data(config), allow_unicode=True, sort_keys=False).encode("utf-8"))
+
+
+def _credential_data(config: dict[str, Any]) -> dict[str, Any]:
+    return {
         "accounts": [
             {
                 "name": str(account.get("name") or ""),
+                "account_id": str(account.get("account_id") or ""),
                 **{field: str(account.get(field) or "") for field in SENSITIVE_ACCOUNT_FIELDS},
                 "cloud_games": {
                     "tokens": normalize_cloud_game_tokens(
@@ -819,8 +937,6 @@ def save_credentials(path: pathlib.Path, config: dict[str, Any]) -> None:
             for index, account in enumerate(config.get("accounts", []), start=1)
         ]
     }
-    with path.open("w", encoding="utf-8", newline="\n") as file:
-        yaml.safe_dump(credentials, file, allow_unicode=True, sort_keys=False)
 
 
 def merge_credentials(config: dict[str, Any], credentials: dict[str, Any]) -> None:
@@ -831,7 +947,7 @@ def merge_credentials(config: dict[str, Any], credentials: dict[str, Any]) -> No
         for account in credentials.get("accounts", [])
         if isinstance(account, dict)
     ]
-    uid_of = lambda account: str(account.get("stuid") or "").strip()
+    uid_of = lambda account: str(account.get("stuid") or cookies.guess_uid(str(account.get("cookie") or ""))).strip()
     name_of = lambda account: str(account.get("name") or "")
     config_uids = Counter(uid_of(account) for account in accounts)
     saved_uids = Counter(uid_of(account) for account in credential_list)
@@ -839,16 +955,25 @@ def merge_credentials(config: dict[str, Any], credentials: dict[str, Any]) -> No
     saved_names = Counter(name_of(account) for account in credential_list)
     by_uid = {uid_of(account): account for account in credential_list if uid_of(account)}
     by_name = {name_of(account): account for account in credential_list if name_of(account)}
+    id_of = lambda account: str(account.get("account_id") or "")
+    config_ids = Counter(map(id_of, accounts))
+    saved_ids = Counter(map(id_of, credential_list))
+    by_id = {id_of(account): account for account in credential_list if id_of(account)}
     for index, account in enumerate(accounts, start=1):
         uid, name = uid_of(account), name_of(account)
         saved = None
-        if uid and config_uids[uid] == saved_uids[uid] == 1:
+        identity = id_of(account)
+        if identity and config_ids[identity] == saved_ids[identity] == 1:
+            candidate = by_id[identity]
+            if uid == uid_of(candidate):
+                saved = candidate
+        elif uid and config_uids[uid] == saved_uids[uid] == 1 and not id_of(by_uid[uid]):
             saved = by_uid[uid]
         elif not uid and name and config_names[name] == saved_names[name] == 1:
             # 仅兼容旧版未保留 UID 的配置，且不能与另一账号抢同一份凭证。
             candidate = by_name[name]
             candidate_uid = uid_of(candidate)
-            if candidate_uid and saved_uids[candidate_uid] == 1 and not config_uids[candidate_uid]:
+            if not id_of(candidate) and candidate_uid and saved_uids[candidate_uid] == 1 and not config_uids[candidate_uid]:
                 saved = candidate
         if saved is None and not account.get("cookie") and any(item.get("cookie") for item in credential_list):
             logger.bind(component="config").warning(
@@ -862,7 +987,7 @@ def merge_credentials(config: dict[str, Any], credentials: dict[str, Any]) -> No
         cloud_saved = saved
         if not uid and name and config_names[name] == saved_names[name] == 1:
             candidate = by_name[name]
-            if not uid_of(candidate):
+            if not uid_of(candidate) and not id_of(candidate):
                 # 纯云游戏账号没有米游社 UID，只恢复唯一同名账号的云 token。
                 cloud_saved = candidate
         merge_account_cloud_game_credentials(account, cloud_saved)

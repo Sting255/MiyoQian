@@ -352,7 +352,7 @@ def reset_debug_dir(folder: str | pathlib.Path) -> pathlib.Path:
     return path
 
 
-def self_check(headless: bool = True) -> dict[str, Any]:
+def self_check(headless: bool = True, interface: int | None = None) -> dict[str, Any]:
     """在服务环境里真拉起一次 Chrome 并打开 harness 页面。
 
     目的：不等 9 点签到失败才发现环境问题。检查链路 =
@@ -369,7 +369,7 @@ def self_check(headless: bool = True) -> dict[str, Any]:
         return result
 
     try:
-        browser = Browser(headless=headless)
+        browser = Browser(headless=headless, interface=interface)
     except Exception as exc:
         result["error"] = f"浏览器初始化失败: {exc}"
         result["seconds"] = round(time.time() - started, 1)
@@ -400,8 +400,13 @@ def solve(
     headless: bool = True,
     max_attempts: int = 5,
     debug_dir: str | pathlib.Path | None = None,
+    interface: int | None = None,
 ) -> tuple[str, str]:
-    """返回 (geetest_validate, geetest_challenge)。"""
+    """返回 (geetest_validate, geetest_challenge)。
+
+    `interface` 是签到用的国内专用网卡编号：给了就让浏览器也从那张网卡出去，
+    否则浏览器走默认路由，出口 IP 与签到请求不一致会被极验判成异常流量。
+    """
 
     def log(message: str) -> None:
         if emit:
@@ -489,12 +494,12 @@ def solve(
         page.click(button["x"], button["y"])
         page.wait_for("document.querySelector('.geetest_item_img') ? 1 : 0", timeout=20)
 
-    browser = Browser(headless=headless)
+    browser = Browser(headless=headless, interface=interface)
     try:
         page = browser.start()
         if hasattr(page, "enable_network_diagnostics"):
             page.enable_network_diagnostics()
-        log("浏览器已启动")
+        log("浏览器已启动" + (f"（经网卡 {interface} 出口）" if browser.proxy is not None else ""))
         browser.open_harness(gt, challenge)
         log("验证页面已加载")
         page.wait_for("window.__gt && window.__gt.status === 'ready'", timeout=35)

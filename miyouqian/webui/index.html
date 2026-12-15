@@ -67,7 +67,11 @@
       </symbol>
     </svg>
 
-    <main class="shell">
+    <div id="connectionNotice" role="status" hidden>
+      <span id="connectionMessage"></span>
+      <button class="ghost" id="connectionRetry" type="button">重新连接</button>
+    </div>
+    <main class="shell" hidden>
       <header class="topbar">
         <div class="brand">
           <span class="brand-mark">
@@ -77,6 +81,8 @@
             <p class="eyebrow">本地控制台</p>
             <h1>米游签</h1>
           </div>
+          <span id="configSaveStatus" class="config-save-status" role="status" aria-live="polite">配置已保存</span>
+          <button id="logoutBtn" class="ghost" type="button" hidden>退出登录</button>
         </div>
         <div class="view-switch" role="tablist" aria-label="界面切换">
           <button
@@ -115,7 +121,7 @@
       <section class="view-panel" data-view-panel="dashboard">
         <section class="status-grid" aria-label="运行状态">
           <div class="metric">
-            <span>账号</span>
+            <span>已配置凭证的账号</span>
             <strong id="accountMetric">-</strong>
           </div>
           <div class="metric">
@@ -123,10 +129,11 @@
             <strong id="scheduleMetric">-</strong>
           </div>
           <div class="metric">
-            <span>下次执行</span>
+            <span id="nextRunLabel">下次执行窗口</span>
             <strong id="nextRun">-</strong>
           </div>
           <div class="metric">
+            <button id="viewLatestRun" class="metric-link" type="button" hidden>查看本次结果</button>
             <span>最近结果</span>
             <strong id="lastResult">-</strong>
           </div>
@@ -134,11 +141,11 @@
 
         <section class="app-layout">
           <div class="config-column">
-            <details class="panel" open>
+            <details class="panel" id="accountPanel" open>
               <summary>
                 <span>
                   <strong>账号</strong>
-                  <small>添加后登录</small>
+                  <small id="accountHint">添加后登录</small>
                 </span>
                 <span class="disclosure" aria-hidden="true"></span>
               </summary>
@@ -154,6 +161,13 @@
                 </button>
               </div>
               <div id="accounts"></div>
+              <div id="setupGuide" class="setup-guide" hidden>
+                <p id="setupHint" class="panel-hint"></p>
+                <div class="actions">
+                  <button id="setupNext" class="ghost" type="button"></button>
+                  <button id="setupDismiss" class="ghost" type="button">收起引导</button>
+                </div>
+              </div>
             </details>
 
             <details class="panel" open>
@@ -240,6 +254,10 @@
                   <span>设备 FP</span>
                   <code id="deviceFp">-</code>
                 </div>
+                <div class="device-row">
+                  <span>FP 来源</span>
+                  <strong id="deviceFpSource">未确认</strong>
+                </div>
               </div>
               <label class="device-select">
                 <span>机型预设</span>
@@ -256,7 +274,7 @@
                 </button>
               </div>
               <p class="panel-hint">
-                换指纹会同时更换机型与设备 ID、设备 FP，用于降低同一网络下多账号被风控的概率，不会影响已经登录的凭证。
+                切换机型会在本地重新生成设备 ID 和 FP，并清除原签发记录。机型预设和服务器签发记录都不能证明来自真实手机，也不能保证免验证。
               </p>
             </details>
 
@@ -293,6 +311,7 @@
                 <input id="runOnStart" type="checkbox" data-autosave />
                 <span>启动后执行一次</span>
               </label>
+              <p class="panel-hint" id="scheduleWindow"></p>
               <hr class="panel-divider" />
               <label class="check-row">
                 <input id="accountGapEnable" type="checkbox" data-autosave />
@@ -356,13 +375,18 @@
                 <span>每跑完一个账号就推送一次（多账号时不用等全部跑完）</span>
               </label>
               <div class="push-channel-list" id="pushChannels"></div>
+              <details id="deliveryPanel">
+                <summary>通知投递记录</summary>
+                <button class="ghost" id="deliveryRefresh" type="button">刷新记录</button>
+                <div id="deliveryList" aria-live="polite"></div>
+              </details>
             </details>
 
             <details class="panel">
               <summary>
                 <span>
                   <strong>验证码识别</strong>
-                  <small>默认关闭，启用请配置打码平台</small>
+                  <small id="captchaMode">遇到验证码时请查看任务提示</small>
                 </span>
                 <span class="disclosure" aria-hidden="true"></span>
               </summary>
@@ -453,13 +477,25 @@
                 </button>
               </div>
               <p class="panel-hint" id="ipCheckResult">
-                会分别检测「国内直连」和「境外流量」两条链路的出口 IP：分流模式（规则模式）的代理下，
-                米游社作为境外服务走的是代理那条路，只看国内出口会漏判。
+                检测签到出口及归属地。配置专用网卡时，检测使用该网卡。
               </p>
             </details>
           </div>
 
           <aside class="side-column">
+            <details class="panel" id="diagnosticsPanel">
+              <summary><span><strong>本机诊断</strong><small>服务、调度和数据目录</small></span><span class="disclosure" aria-hidden="true"></span></summary>
+              <div class="actions">
+                <button class="ghost" id="diagnosticsRefresh" type="button">重新检查</button>
+                <button class="ghost" id="setupReopen" type="button">打开设置引导</button>
+              </div>
+              <p id="diagnosticsSummary" class="panel-hint" role="status"></p>
+              <details id="diagnosticsPreview" hidden>
+                <summary>查看导出内容</summary>
+                <pre id="diagnosticsJson"></pre>
+                <button id="diagnosticsDownload" type="button" class="ghost">下载诊断 JSON</button>
+              </details>
+            </details>
             <article class="panel log-panel">
               <div class="panel-head">
                 <div>
@@ -469,18 +505,50 @@
               </div>
               <pre id="logs" class="logs"></pre>
             </article>
+            <article class="panel">
+              <div class="panel-head"><div><h2>运行历史</h2><p>最近 60 轮。请在米游社 App 完成验证，再展开当天的记录核对签到状态。</p></div></div>
+              <div class="form-grid two compact">
+                <label><span>业务日期</span><input id="historyDate" type="date" /></label>
+                <label><span>状态</span><select id="historyStatus">
+                  <option value="">全部</option><option value="success">已完成</option>
+                  <option value="partial">部分失败</option><option value="failed">失败</option>
+                  <option value="stopped">已停止</option><option value="interrupted">意外中断</option>
+                  <option value="running">执行中</option><option value="skipped">已跳过</option>
+                </select></label>
+                <label><span>账号名称</span><input id="historyAccount" type="search" placeholder="筛选执行时的名称" /></label>
+              </div>
+              <div id="runHistory" aria-live="polite"><p class="panel-hint">暂无运行记录</p></div>
+            </article>
           </aside>
         </section>
       </section>
 
       <section class="view-panel is-hidden" data-view-panel="shop">
+        <article class="panel" id="exchangeReviewPanel" hidden>
+          <div class="panel-head"><div><h2>兑换结果待核对</h2><p>先在米游社核对订单与扣币记录，再标记结果</p></div></div>
+          <div id="exchangeReview"></div>
+        </article>
+        <section class="panel shop-account" aria-label="兑换账号和米游币">
+          <label>
+            <span>兑换账号</span>
+            <select id="shopAccount"></select>
+          </label>
+          <div>
+            <strong id="shopBalance" role="status">请选择兑换账号</strong>
+            <p id="shopAccountHint" class="shop-account-hint" role="status"></p>
+          </div>
+          <div class="shop-account-actions">
+            <button id="shopBalanceRefresh" class="ghost" type="button" disabled>刷新余额</button>
+            <button id="shopAccountManage" class="ghost" type="button" hidden>前往账号管理</button>
+          </div>
+        </section>
         <section class="status-grid shop-status" aria-label="商品兑换状态">
           <div class="metric">
             <span>自动兑换</span>
             <strong id="shopScheduleMetric">-</strong>
           </div>
           <div class="metric">
-            <span>下次兑换</span>
+            <span>下次计划执行（全部账号）</span>
             <strong id="shopNextRun">-</strong>
           </div>
           <div class="metric">
@@ -499,31 +567,49 @@
               <div class="panel-head shop-head">
                 <div>
                   <h2>店铺商品</h2>
-                  <p>商品图片、兑换时间、库存、价格与限购信息</p>
+                  <p id="shopGoodsSummary" role="status">商品图片、兑换时间、库存、价格与限购信息</p>
                 </div>
-                <div class="shop-tools">
-                  <div class="select-wrapper" style="width: 35%; flex: 0 0 auto;">
+              </div>
+              <div class="shop-tools">
+                  <input id="shopSearch" type="search" aria-label="按商品名称搜索" placeholder="搜索商品名称" />
+                  <div class="select-wrapper">
                     <select id="shopGameFilter" aria-label="商品分区"></select>
                     <svg class="select-arrow" width="12" height="8" aria-hidden="true">
                       <use href="#arrow-down"/>
                     </svg>
                   </div>
-                  <!-- 新增状态筛选 -->
-                  <div class="select-wrapper" style="width: 25%; flex: 0 0 auto;">
+                  <div class="select-wrapper">
                     <select id="shopStatusFilter" aria-label="商品状态">
-                      <option value="">全部</option>
+                      <option value="">全部状态</option>
                       <option value="sold_out">已售罄</option>
                       <option value="available">可兑换</option>
+                      <option value="restock">即将补货</option>
                     </select>
                     <svg class="select-arrow" width="12" height="8" aria-hidden="true">
                       <use href="#arrow-down"/>
                     </svg>
                   </div>
+                  <div class="select-wrapper">
+                    <select id="shopAccountFilter" aria-label="按当前兑换账号筛选">
+                      <option value="">全部商品</option>
+                      <option value="affordable">余额足够</option>
+                      <option value="planned">本账号已加计划</option>
+                    </select>
+                    <svg class="select-arrow" width="12" height="8" aria-hidden="true"><use href="#arrow-down"/></svg>
+                  </div>
+                  <div class="select-wrapper">
+                    <select id="shopSort" aria-label="商品排序">
+                      <option value="">默认排序</option>
+                      <option value="price-asc">价格从低到高</option>
+                      <option value="price-desc">价格从高到低</option>
+                      <option value="next">下次开兑时间</option>
+                    </select>
+                    <svg class="select-arrow" width="12" height="8" aria-hidden="true"><use href="#arrow-down"/></svg>
+                  </div>
                   <button class="ghost" id="shopRefreshBtn" type="button" title="刷新商品">
                     <svg><use href="#i-refresh"></use></svg>
                     <span>刷新商品</span>
                   </button>
-                </div>
               </div>
               <div id="shopGoods" class="shop-goods"></div>
             </article>
@@ -542,10 +628,8 @@
                 <span>启用商品自动兑换</span>
               </label>
               <small class="panel-hint">
-                商品开卖的瞬间会连着发兑换请求：<strong>抢到就立刻停</strong>；
-                一直没抢到就坚持到「最多抢几秒」用完为止。
-                每两次之间会随机等一小会儿，<strong>最长不超过</strong>「最多隔几秒发一次」——
-                填 0.3 就是 0~0.3 秒之间随机（加随机是为了别让节奏太机械）。
+                到点后按已保存的计划兑换，抢到就立刻停。明确失败时会在设置的时长内重试，随机间隔最长不超过设定值。结果不明时停止重试，等待核对。
+                成功、需要验证或回执不明时停止。<strong>回执不明请先核对订单和扣币记录。</strong>
               </small>
               <div class="form-grid two compact">
                 <label>
@@ -555,7 +639,7 @@
                     type="number"
                     min="0"
                     max="30"
-                    step="0.5"
+                    step="any"
                     data-autosave
                   />
                 </label>
@@ -566,7 +650,7 @@
                     type="number"
                     min="0.05"
                     max="5"
-                    step="0.05"
+                    step="any"
                     data-autosave
                   />
                 </label>
@@ -576,6 +660,21 @@
                 <input id="shopPush" type="checkbox" data-autosave />
                 <span>发送兑换结果推送（复用签到推送配置）</span>
               </label>
+              <div class="form-grid two compact" style="margin-top: 12px">
+                <label>
+                  <span>余额提醒阈值（米游币）</span>
+                  <input
+                    id="shopBalanceReminder"
+                    type="number"
+                    min="0"
+                    step="1"
+                    data-autosave
+                  />
+                </label>
+              </div>
+              <small class="panel-hint">
+                每日签到后余额达到该数值时推送提醒去兑换（复用签到推送配置）；填 0 关闭。
+              </small>
             </article>
 
             <article class="panel">
@@ -594,6 +693,13 @@
       </section>
     </main>
 
+    <aside id="configSaveError" class="config-save-error" role="alert" hidden>
+      <strong>修改尚未保存</strong>
+      <p id="configSaveErrorText"></p>
+      <button id="configSaveCompare" type="button" hidden>对比普通设置</button>
+      <button id="configSaveRetry" type="button">重试保存</button>
+      <button id="configSaveReload" type="button">放弃本页修改并重新载入</button>
+    </aside>
     <div class="toast" id="toast" role="status" aria-live="polite"></div>
     <script src="/app.js"></script>
   </body>

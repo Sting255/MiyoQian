@@ -72,18 +72,15 @@ device:
 features:
   game_checkin: true           # 游戏社区签到（原神/星铁/绝区零等）
   cloud_game_checkin: false    # 云游戏签到（云原神/云绝区零，需要单独配 token）
-  bbs_tasks: false             # 米游币任务（看帖、点赞、分享）—— 容易触发验证码，建议先用一段时间再开
+  bbs_tasks: false             # 米游币社区签到；阅读、点赞、分享已停用
 
 # 验证码识别（可选；本地识别免费，需要在有 Chrome/Edge 的机器上运行）
 captcha:
   max_retries: 3
   channels:
     # 本地识别：用本机浏览器跑极验自己的 JS + 视觉模型判断点选
-    - provider: local
-      enable: false
-      headless: true     # false = 显示浏览器窗口，便于排查
-      max_attempts: 5    # 单次验证码最多尝试次数
-      model_path: ""     # 留空用极验专用分类模型；填写路径则使用 CLIP 模型
+    # - provider: local
+    #   enable: false
     # 打码狗：按次计费，填 userkey 即可
     - provider: damagou
       enable: false
@@ -95,6 +92,7 @@ captcha:
 # 每隔一段时间复查，回到大陆后自动继续；超过最长等待时间就放弃本次。
 ip_guard:
   enable: true             # 关闭后不再检查，境外 IP 也会照常签到
+  domestic_interface: null # Windows 网卡编号；设置后仅用该网卡执行签到，必须确认大陆出口
   check_interval: 300      # 复查间隔（秒），默认 5 分钟
   max_wait: 7200           # 最长等待（秒），默认 2 小时；0 = 一直等
   notify: true             # 暂停 / 恢复 / 放弃时推送通知
@@ -107,9 +105,9 @@ ip_guard:
 schedule:
   enable: false             # 先在网页里手动跑通，再打开它
   time: "09:00"             # 每天基准执行时间（记得带引号，不加引号 YAML 会当成 540）
-  jitter_minutes: 30        # 随机波动（避免整点被风控）
+  jitter_minutes: 45        # 基准时间后最多延后 45 分钟
   run_on_start: false       # Web 启动后立即执行一次
-  catch_up: true            # 到点了却没跑完就补跑：电脑当时关着，或跑到一半被注销/重启打断
+  catch_up: false           # 按需开启：启动时补跑当日到点但未完成的账号
 
 # === 账号之间的等待 ===
 # 多账号时，跑完一个账号先随机等一会儿再跑下一个，让它们看起来像不同时段
@@ -124,7 +122,8 @@ account_gap:
 web:
   host: "127.0.0.1"   # 仅本机访问；想局域网/外网访问改成 "0.0.0.0"
   port: 5890          # 端口
-  password: ""        # 留空 = 无密码；外网访问必须设置
+  password: ""        # 外部监听时，在服务器运行 python main.py web-password 设置
+  secure_cookie: false # 仅通过 HTTPS 访问时设为 true
 
 # === 游戏签到 ===
 # 默认原神/星铁/绝区零，需要其他游戏就把 game_code 加进去
@@ -152,8 +151,8 @@ bbs:
   forums:
     - 5              # 大别野
     - 2              # 原神
-    - 6              # 崩坏：星穹铁道
-    - 8              # 绝区零
+    # - 6            # 崩坏：星穹铁道
+    # - 8            # 绝区零
     # 注意：这里填的是上面的社区 ID（1/2/3/4/5/6/8），不是论坛的 forum_id
     # - 1            # 崩坏3
     # - 4            # 未定事件簿（forum_id 是 37）
@@ -217,5 +216,6 @@ shop_exchange:
   enable: false         # 只管"到点自动抢"；关着也能在商品卡片上手动点「兑换」
   retry_seconds: 20     # 到点后最多抢几秒（0 = 只发一次，不重试）
   retry_interval: 0.4   # 每两次请求之间最多隔几秒（实际在 0~这个数之间随机；最小 0.05，填 0 会被纠正成 0.05）
-  push: true            # 兑换结束后是否推送结果
+  push: false           # 需要兑换结果通知时开启
+  balance_reminder: 0   # 每日签到后米游币余额达到此数值时提醒去兑换（0 = 关闭）
   plans: []

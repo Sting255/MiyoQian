@@ -142,7 +142,7 @@ class GapWiringTest(IsolatedConfigTest):
             mock.patch.object(runner, "GameCheckin", FakeGameCheckin),
             mock.patch.object(runner, "ApiClient", lambda *a, **k: _Ctx()),
             mock.patch.object(runner, "ensure_mainland_ip", lambda *a, **k: True),
-            mock.patch.object(runner, "save_config", lambda *a, **k: None),
+            mock.patch.object(runner, "persist_task_credentials", lambda *a, **k: None),
         ):
             runner.run_tasks(load_config(self.config_path), str(self.config_path))
         return waited
@@ -179,7 +179,7 @@ class GapWiringTest(IsolatedConfigTest):
             mock.patch.object(runner, "GameCheckin", FakeGameCheckin),
             mock.patch.object(runner, "ApiClient", lambda *a, **k: _Ctx()),
             mock.patch.object(runner, "ensure_mainland_ip", lambda *a, **k: True),
-            mock.patch.object(runner, "save_config", lambda *a, **k: None),
+            mock.patch.object(runner, "persist_task_credentials", lambda *a, **k: None),
         ):
             runner.run_tasks(load_config(self.config_path), str(self.config_path))
         self.assertEqual(waited, [], "只有一个账号时不该等待")

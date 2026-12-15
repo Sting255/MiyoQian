@@ -14,7 +14,7 @@ import threading
 import time
 from typing import Any, Callable
 
-from ..core.ipcheck import LinkReport, probe_links
+from ..core.ipcheck import LinkReport, probe_domestic_interface, probe_links
 from .notifier import send_push
 
 EmitFn = Callable[[str], None]
@@ -36,17 +36,19 @@ def ensure_mainland_ip(
     stop_event: threading.Event | None = None,
     sleep: Callable[[float], None] = time.sleep,
     probe_fn: Callable[..., LinkReport] | None = None,
+    wait: bool = True,
 ) -> bool:
     """确认出口 IP 在中国大陆。返回 True 表示可以继续签到。"""
     # 运行时再取 probe，便于测试替换
     probe_fn = probe_fn or probe_links
     guard = config.get("ip_guard") or {}
-    if not guard.get("enable"):
+    interface = guard.get("domestic_interface")
+    if interface is None and not guard.get("enable"):
         return True
     interval = max(int(guard.get("check_interval") or 300), 30)
     max_wait = max(int(guard.get("max_wait") or 0), 0)
     notify = bool(guard.get("notify", True))
-    block_on_error = str(guard.get("on_error") or "allow").lower() == "block"
+    block_on_error = interface is not None or str(guard.get("on_error") or "allow").lower() == "block"
     endpoints = guard.get("endpoints") or []
 
     waited = 0
@@ -55,7 +57,9 @@ def ensure_mainland_ip(
         if stop_event is not None and stop_event.is_set():
             add("# ⏹ IP 等待已被手动停止")
             return False
-        report = probe_fn(domestic=endpoints or None)
+        report = (
+            probe_domestic_interface(interface) if interface is not None else probe_fn(domestic=endpoints or None)
+        )
         verdict = report.mainland
 
         if verdict is True:
@@ -69,7 +73,8 @@ def ensure_mainland_ip(
                     True,
                 )
             else:
-                add(f"# 🌐 出口 IP 检测通过：{report.location.label}（中国大陆）")
+                route = f"（国内专用网卡 {interface}）" if interface is not None else "（中国大陆）"
+                add(f"# 🌐 出口 IP 检测通过：{report.location.label}{route}")
             return True
 
         if verdict is False:
@@ -87,6 +92,8 @@ def ensure_mainland_ip(
                 return True
             detail = reason
 
+        if not wait:
+            return False
         if not paused:
             paused = True
             if verdict is False:
@@ -97,6 +104,8 @@ def ensure_mainland_ip(
                 add(f"# 🚫 无法确认出口 IP 属地（{reason}），按配置暂停签到")
                 pause_title = "米游签 · 暂停签到（无法确认出口 IP 属地）"
                 resume_hint = "查询恢复且确认大陆出口后会自动继续"
+            if interface is not None:
+                resume_hint = f"网卡 {interface} 确认为大陆出口后会自动继续"
             wait_hint = f"每 {format_duration(interval)}复查一次"
             wait_hint += f"，最多等 {format_duration(max_wait)}" if max_wait else "，不限时长"
             add(f"# ⏳ {wait_hint}；{resume_hint}")

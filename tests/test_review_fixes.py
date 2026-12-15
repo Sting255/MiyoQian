@@ -13,6 +13,7 @@ import pathlib
 import threading
 import time
 import unittest
+import copy
 from email.utils import parsedate_to_datetime
 from unittest import mock
 
@@ -140,6 +141,81 @@ class JitterRecheckTest(unittest.TestCase):
         with mock.patch.object(scheduler, "_wait_jitter", lambda schedule, due: True):
             scheduler._loop_once()
         self.assertEqual(calls, [1])
+
+    def test_changing_time_during_jitter_cancels_old_dispatch(self) -> None:
+        config = base_config()
+        config["schedule"].update(enable=True, time="09:00", jitter_minutes=30)
+        calls = []
+        scheduler = self._scheduler(config, calls)
+        scheduler._next_run = dt.datetime.now() - dt.timedelta(seconds=1)
+
+        def change_time(schedule, due_run):
+            updated = copy.deepcopy(config)
+            updated["schedule"]["time"] = "10:15"
+            scheduler.reload(updated)
+            return True
+
+        with mock.patch.object(scheduler, "_wait_jitter", change_time):
+            scheduler._loop_once()
+        self.assertEqual(calls, [])
+        self.assertIsNone(scheduler._next_run)
+
+    def test_real_jitter_wait_is_woken_by_schedule_edit(self) -> None:
+        config = base_config()
+        config["schedule"].update(enable=True, jitter_minutes=30)
+        scheduler = self._scheduler(config, [])
+        waiting = threading.Event()
+        original_wait = scheduler._wake.wait
+        result = []
+
+        def observed_wait(timeout=None):
+            waiting.set()
+            return original_wait(timeout)
+
+        with mock.patch.object(scheduler._wake, "wait", observed_wait), mock.patch(
+            "miyouqian.service.scheduler.random.randint", return_value=60
+        ):
+            thread = threading.Thread(target=lambda: result.append(
+                scheduler._wait_jitter(config["schedule"], None)))
+            thread.start()
+            try:
+                self.assertTrue(waiting.wait(2))
+                updated = copy.deepcopy(config)
+                updated["schedule"]["jitter_minutes"] = 1
+                scheduler.reload(updated)
+                thread.join(timeout=2)
+                self.assertFalse(thread.is_alive())
+                self.assertEqual(result, [False])
+            finally:
+                scheduler._wake.set()
+                thread.join(timeout=2)
+
+    def test_unrelated_save_keeps_wait_and_log_callback_has_no_lock(self) -> None:
+        config = base_config()
+        config["schedule"].update(enable=True, time="09:00")
+        scheduler = self._scheduler(config, [])
+        scheduler._next_run = dt.datetime.now() + dt.timedelta(hours=1)
+        expected = scheduler._next_run
+        changed = copy.deepcopy(config)
+        changed["push"]["error_only"] = True
+        scheduler.reload(changed)
+        self.assertFalse(scheduler._wake.is_set())
+        self.assertEqual(scheduler._next_run, expected)
+
+        unlocked = []
+        def log(message):
+            acquired = scheduler._lock.acquire(blocking=False)
+            unlocked.append(acquired)
+            if acquired:
+                scheduler._lock.release()
+
+        scheduler.log = log
+        changed = copy.deepcopy(config)
+        changed["schedule"]["time"] = "10:15"
+        scheduler.reload(changed)
+        with mock.patch.object(scheduler._wake, "wait", return_value=True):
+            scheduler._loop_once()
+        self.assertEqual(unlocked, [True])
 
 
 class SkipNoticeTest(unittest.TestCase):

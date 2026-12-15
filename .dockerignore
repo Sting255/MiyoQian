@@ -1,4 +1,5 @@
 .venv/
+.tmp-tests/
 __pycache__/
 *.pyc
 .git/
@@ -10,5 +11,10 @@ logs/
 data/
 *.log
 .env
+**/*.myq-lock
+**/*.myq-journal
+**/*.myq-pending
+**/.myq-tmp-*
+**/.myq-backups/
 docs/
 tests/

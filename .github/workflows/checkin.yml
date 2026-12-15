@@ -61,9 +61,11 @@ jobs:
           MIYOUQIAN_CONFIG: ${{ secrets.MIYOUQIAN_CONFIG }}
           MIYOUQIAN_CREDENTIALS: ${{ secrets.MIYOUQIAN_CREDENTIALS }}
         run: |
-          python - <<'PY'
+          umask 077
+          uv run --frozen python - <<'PY'
           import os
           from pathlib import Path
+          import yaml
 
           config = os.environ.get("MIYOUQIAN_CONFIG", "")
           credentials = os.environ.get("MIYOUQIAN_CREDENTIALS", "")
@@ -72,8 +74,16 @@ jobs:
           if not credentials.strip():
               raise SystemExit("缺少 GitHub Secret: MIYOUQIAN_CREDENTIALS")
 
+          try:
+              settings = yaml.safe_load(config)
+              if not isinstance(settings, dict):
+                  raise SystemExit("请核对 MIYOUQIAN_CONFIG 格式")
+              # 托管作业使用工作区内的临时存储，避免引用部署主机的绝对路径。
+              settings["storage"] = {"data_dir": "data", "credentials_file": "credentials.yaml", "log_dir": "logs"}
+              config = yaml.safe_dump(settings, allow_unicode=True, sort_keys=False)
+          except (yaml.YAMLError, TypeError):
+              raise SystemExit("请核对 MIYOUQIAN_CONFIG 格式") from None
           Path("data").mkdir(exist_ok=True)
-          Path("logs").mkdir(exist_ok=True)
           Path("config.yaml").write_text(config.rstrip() + "\n", encoding="utf-8")
           Path("data/credentials.yaml").write_text(credentials.rstrip() + "\n", encoding="utf-8")
           PY
@@ -84,7 +94,8 @@ jobs:
           RUN_ACCOUNT: ${{ inputs.account || '' }}
         run: |
           set -e
-          cmd=(uv run python main.py run)
+          umask 077
+          cmd=(uv run --frozen python main.py run)
 
           case "${RUN_MODE}" in
             只执行游戏社区/云游戏签到|只执行游戏签到|games)
@@ -105,33 +116,27 @@ jobs:
             cmd+=(--account "${RUN_ACCOUNT}")
           fi
 
-          "${cmd[@]}"
+          # CLI 的终端输出可能含账号信息，作业日志仅显示下方结构化统计。
+          "${cmd[@]}" >/dev/null 2>&1
 
       - name: 输出任务摘要
         if: always()
         run: |
           python - <<'PY'
+          import json
+          from collections import Counter
           from pathlib import Path
 
-          log_file = Path("logs/miyouqian.log")
-          if not log_file.exists():
-              print("未生成日志文件")
-              raise SystemExit(0)
-
-          keywords = (
-              "开始执行签到任务",
-              "游戏社区签到汇总",
-              "游戏签到汇总",
-              "云游戏签到汇总",
-              "米游币任务汇总",
-              "社区任务结束",
-              "今日任务已完成",
-              "失败",
-              "推送结果",
-              "签到任务执行完成",
-          )
-          lines = log_file.read_text(encoding="utf-8", errors="replace").splitlines()
-          summary = [line for line in lines if any(keyword in line for keyword in keywords)]
-          for line in summary[-120:]:
-              print(line)
+          try:
+              run = json.loads(Path("data/run_history.json").read_text(encoding="utf-8"))[0]
+              accounts = Counter(item["status"] for item in run["accounts"])
+              deliveries = Counter(item["status"] for item in run.get("deliveries", []))
+              states = {"success": "成功", "partial": "部分失败", "failed": "失败", "skipped": "跳过",
+                        "stopped": "已停止", "interrupted": "中断", "running": "缺少结束记录"}
+              print("本轮结果", states.get(run["status"], "未知"))
+              print("账号总数", len(run["accounts"]), "成功", accounts["success"], "失败", accounts["failed"],
+                    "跳过", accounts["skipped"], "未执行", accounts["blocked"] + accounts["not_run"])
+              print("通知渠道已接受", deliveries["success"], "明确失败", deliveries["failed"], "未知", deliveries["unknown"])
+          except (OSError, ValueError, IndexError, KeyError, TypeError, AttributeError):
+              print("运行记录不可用，请检查配置、账号选择与任务步骤退出状态。")
           PY

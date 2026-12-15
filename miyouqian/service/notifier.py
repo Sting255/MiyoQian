@@ -13,9 +13,10 @@ import smtplib
 import time
 from datetime import datetime
 from email.message import EmailMessage
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import quote_plus
 from ..core.onebot import OneBotHTTP
+from ..core import notification_history
 
 import httpx
 from loguru import logger
@@ -67,12 +68,28 @@ class PushFailed(RuntimeError):
     """推送服务返回了业务错误（HTTP 200 但内容是失败）。"""
 
 
+class PushResult(str):
+    """兼容现有文字返回值，并保留不含目标地址或凭证的渠道结果。"""
+
+    def __new__(cls, text: str, deliveries: list[dict[str, Any]]):
+        result = super().__new__(cls, text)
+        result.deliveries = deliveries
+        return result
+
+
+def delivery_result(provider: str, status: str, reason: str = "") -> dict[str, str]:
+    return {"provider": provider, "status": status, "reason": reason,
+            "finished_at": datetime.now().astimezone().isoformat(timespec="seconds")}
+
+
 def send_push(
     config: dict[str, Any],
     title: str,
     message: str,
     success: bool = True,
     force: bool = False,
+    *, history: pathlib.Path | None = None, kind: str = "run", reference: str = "",
+    parent: str = "",
 ) -> str:
     push = config.get("push") or {}
     if not push.get("enable"):
@@ -85,19 +102,53 @@ def send_push(
     channels = push_channels(push)
     if not channels:
         return "推送失败: 未配置推送通道"
-    results: list[str] = []
+    return _deliver(channels, lambda client, provider, channel: _send(client, provider, channel, title, message, success),
+                    history, kind, reference, success, parent)
+
+
+def _deliver(channels: list[dict[str, Any]], send: Callable, history: pathlib.Path | None,
+             kind: str, reference: str, success: bool, parent: str = "") -> PushResult:
+    if parent and not history:
+        raise ValueError("重发需要原始通知记录")
+    providers = [str(channel.get("provider") or "").strip().lower() for channel in channels]
+    event = None
+    if history:
+        try:
+            event = notification_history.begin(history, providers, kind, reference, success, parent)
+        except (OSError, ValueError):
+            if parent:
+                raise
+            logger.warning("通知历史无法写入，请检查数据目录")
+    deliveries: list[dict[str, str]] = []
+
+    def record(provider: str, status: str, reason: str = "") -> None:
+        item = delivery_result(provider, status, reason)
+        deliveries.append(item)
+        if event:
+            try:
+                notification_history.finish(history, event["event_id"], len(deliveries) - 1, item)
+            except (OSError, ValueError):
+                logger.warning("通知回执保存失败，请检查数据目录")
+
     try:
         with httpx.Client(timeout=20, follow_redirects=True) as client:
-            for channel in channels:
-                provider = str(channel.get("provider") or "").strip().lower()
+            for provider, channel in zip(providers, channels):
                 try:
-                    _send(client, provider, channel, title, message, success)
-                    results.append(f"{provider}: 成功")
+                    if parent:
+                        _send(client, provider, channel, "【重发】米游签通知摘要", "【重发】" + event["summary"], event["success"])
+                    else:
+                        send(client, provider, channel)
+                    record(provider, "success")
                 except Exception as exc:
-                    results.append(f"{provider}: 失败 ({exc})")
-        return "推送结果: " + "；".join(results)
+                    status = "failed" if isinstance(exc, (PushFailed, ValueError)) else "unknown"
+                    record(provider, status, type(exc).__name__)
     except Exception as exc:
-        return f"推送失败: {exc}"
+        for provider in providers[len(deliveries):]:
+            record(provider, "failed", type(exc).__name__)
+    labels = {"success": "成功", "failed": "失败", "unknown": "回执未知"}
+    results = [f"{item['provider']}: {labels[item['status']]}" + (f" ({item['reason']})" if item['reason'] else "")
+               for item in deliveries]
+    return PushResult("推送结果: " + "；".join(results), deliveries)
 
 
 def send_exchange_push(
@@ -107,6 +158,7 @@ def send_exchange_push(
     result: dict[str, Any],
     plan: dict[str, Any],
     success: bool = True,
+    *, history: pathlib.Path | None = None,
 ) -> str:
     """发送商品兑换推送"""
     push = config.get("push") or {}
@@ -117,19 +169,10 @@ def send_exchange_push(
     channels = push_channels(push)
     if not channels:
         return "推送失败: 未配置推送通道"
-    results: list[str] = []
-    try:
-        with httpx.Client(timeout=20, follow_redirects=True) as client:
-            for channel in channels:
-                provider = str(channel.get("provider") or "").strip().lower()
-                try:
-                    _send_exchange(client, provider, channel, title, goods_name, result, plan, success)
-                    results.append(f"{provider}: 成功")
-                except Exception as exc:
-                    results.append(f"{provider}: 失败 ({exc})")
-        return "推送结果: " + "；".join(results)
-    except Exception as exc:
-        return f"推送失败: {exc}"
+    def deliver(client, provider, channel):
+        _send_exchange(client, provider, channel, title, goods_name, result, plan, success)
+
+    return _deliver(channels, deliver, history, "exchange", str(result.get("operation_id") or ""), success)
 
 
 def push_channels(push: dict[str, Any]) -> list[dict[str, Any]]:
@@ -194,7 +237,7 @@ def _send_exchange(
         try:
             bot.send_msg(user_id=user_id, group_id=group_id, message=text, message_type=message_type)
         except Exception as ex:
-            raise ValueError(f"QQ推送通道暂不可用，{ex}")
+            raise RuntimeError("QQ 推送未取得回执") from ex
         return
 
     if provider == "pushplus":
@@ -205,7 +248,7 @@ def _send_exchange(
         )
         try:
             request_json(client, "POST", url, json=payload)
-        except Exception:
+        except PushFailed:
             payload = pushplus_payload(
                 token, title, build_exchange_markdown(title, goods_name, result, plan, success), "markdown", topic
             )
@@ -321,7 +364,7 @@ def _send(client: httpx.Client, provider: str, push: dict[str, Any], title: str,
         try:
             bot.send_msg(user_id = user_id, group_id = group_id, message = qq_message, message_type = message_type)
         except Exception as ex:
-            raise ValueError(f"QQ推送通道暂不可用，{ex}")
+            raise RuntimeError("QQ 推送未取得回执") from ex
         return
 
 
@@ -332,7 +375,7 @@ def _send(client: httpx.Client, provider: str, push: dict[str, Any], title: str,
         payload = pushplus_payload(token, title, build_push_html(title, message, success), "html", topic)
         try:
             request_json(client, "POST", url, json=payload)
-        except Exception:
+        except PushFailed:
             request_json(client, "POST", url, json=pushplus_payload(token, title, markdown_message, "markdown", topic))
         return
 
@@ -356,7 +399,10 @@ def _send(client: httpx.Client, provider: str, push: dict[str, Any], title: str,
 
     if provider in {"feishubot", "feishu", "飞书"}:
         require(webhook, "webhook")
-        request_json(client, "POST", webhook, json=build_feishu_post(title, message, success))
+        payload = build_feishu_post(title, message, success)
+        if title == "【重发】米游签通知摘要":
+            payload["content"]["post"]["zh_cn"]["content"] = [[{"tag": "text", "text": message}]]
+        request_json(client, "POST", webhook, json=payload)
         return
 
     if provider in {"email", "smtp", "mail", "邮箱"}:
@@ -1083,13 +1129,26 @@ def push_run_result(config: dict[str, Any], lines: list[str]) -> tuple[bool, str
     cli 和 web 以前各写一份同样的「判成功 → 拼标题 → 发推送」，
     改一处漏一处；现在只有这一份实现。
     """
-    success = is_task_success(lines)
+    run_result = getattr(lines, "result", None)
+    success = (run_result["status"] == "success" or
+               (run_result["status"] == "skipped" and is_task_success(lines))) if run_result else is_task_success(lines)
+    title = build_push_title(lines, success)
+    if run_result and run_result["status"] == "stopped":
+        title = "米游签 · 已停止"
+    record = getattr(lines, "record", None)
     result = send_push(
         config,
-        build_push_title(lines, success),
+        title,
         "\n".join(lines),
         success=success,
+        history=record.path.with_name(notification_history.FILENAME) if record else None,
+        reference=run_result["run_id"] if record else "",
     )
+    if record is not None:
+        try:
+            record.deliveries(getattr(result, "deliveries", []))
+        except (OSError, ValueError):
+            logger.warning("任务通知投递记录保存失败，请检查数据目录")
     return success, result
 
 

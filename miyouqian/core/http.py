@@ -10,9 +10,25 @@ from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
+from .domestic import DomesticTransport
+
 
 class ApiError(RuntimeError):
     """接口或网络错误。"""
+
+    def __init__(self, message: str, *, retryable: bool = False) -> None:
+        super().__init__(message)
+        self.retryable = retryable
+
+
+def read_status(client: ApiClient, url: str, **kwargs: Any) -> dict[str, Any]:
+    try:
+        return client.get_json(url, **kwargs)
+    except ApiError as exc:
+        if not exc.retryable:
+            raise
+    time.sleep(1)
+    return client.get_json(url, **kwargs)
 
 
 def _safe_url(url: str) -> str:
@@ -40,7 +56,7 @@ IPV4_SOURCE_ADDRESS = "0.0.0.0"
 DEFAULT_JITTER_RANGE: tuple[float, float] = (3.0, 7.0)
 
 
-def shop_client(timeout: float = 15.0) -> "ApiClient":
+def shop_client(timeout: float | httpx.Timeout = 15.0, *, connect_retries: int = 3) -> "ApiClient":
     """抢购 / 立即执行这类路径用的客户端：**不做请求前抖动**。
 
     ExchangeScheduler 已经把时间校准到亚秒级再精确触发，
@@ -48,29 +64,36 @@ def shop_client(timeout: float = 15.0) -> "ApiClient":
     而且 shop_exchange.retry_interval 也会被这个等待彻底盖掉
     （20 秒窗口只够发 3~4 次请求）。
     """
-    return ApiClient(timeout=timeout, jitter_range=None)
+    return ApiClient(timeout=timeout, jitter_range=None, connect_retries=connect_retries)
 
 
 class ApiClient:
     def __init__(
         self,
-        timeout: float = 30.0,
+        timeout: float | httpx.Timeout = 30.0,
         jitter_range: tuple[float, float] | None = DEFAULT_JITTER_RANGE,
         force_ipv4: bool = True,
+        *,
+        connect_retries: int = 3,
+        domestic_interface: int | None = None,
     ) -> None:
         # 每次 HTTP 请求前的随机抖动（秒），模拟真人操作节奏
         # 传 None 或 (0, 0) 可禁用
         # 默认 (3, 7)：平均 5 秒，让签到操作看起来更像人在手动操作
         self.jitter_range = jitter_range
         self.force_ipv4 = force_ipv4
-        transport_kwargs: dict[str, Any] = {"retries": 3}
+        transport_kwargs: dict[str, Any] = {"retries": connect_retries}
         if force_ipv4:
             transport_kwargs["local_address"] = IPV4_SOURCE_ADDRESS
-        transport = httpx.HTTPTransport(**transport_kwargs)
+        if domestic_interface is None:
+            transport = httpx.HTTPTransport(**transport_kwargs)
+        else:
+            transport = DomesticTransport(domestic_interface, retries=connect_retries)
         self._client = httpx.Client(
             timeout=timeout,
             transport=transport,
             follow_redirects=True,
+            trust_env=domestic_interface is None,
         )
 
     def get_json(self, url: str, **kwargs: Any) -> dict[str, Any]:
@@ -103,10 +126,12 @@ class ApiClient:
             data = response.json()
         except httpx.HTTPError as exc:
             detail = type(exc).__name__
+            retryable = isinstance(exc, (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError))
             if isinstance(exc, httpx.HTTPStatusError):
                 detail += f", HTTP {exc.response.status_code}"
+                retryable = exc.response.status_code in {502, 503, 504}
             # httpx 的异常原文通常包含合并 params 后的完整 URL。
-            raise ApiError(f"网络请求失败: {_safe_url(url)} ({detail})") from None
+            raise ApiError(f"网络请求失败: {_safe_url(url)} ({detail})", retryable=retryable) from None
         except ValueError:
             raise ApiError(f"接口返回不是 JSON: {_safe_url(url)}") from None
         if not isinstance(data, dict):

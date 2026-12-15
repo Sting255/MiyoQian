@@ -34,6 +34,23 @@ def is_enabled(config: dict[str, Any]) -> bool:
     return _active_channel(config) is not None
 
 
+def domestic_interface(config: dict[str, Any]) -> int | None:
+    """签到用的国内专用网卡编号；没配就是 None（浏览器走默认路由）。"""
+    if not isinstance(config, dict):
+        return None
+    guard = config.get("ip_guard")
+    if not isinstance(guard, dict):
+        return None
+    interface = guard.get("domestic_interface")
+    if interface is None:
+        return None
+    try:
+        value = int(interface)
+    except (TypeError, ValueError):
+        return None
+    return value if value > 0 else None
+
+
 def active_provider_label(config: dict[str, Any]) -> str:
     channel = _active_channel(config)
     if not channel:
@@ -139,6 +156,7 @@ def _solve_local(
             headless=bool(channel.get("headless", True)),
             max_attempts=int(channel.get("max_attempts") or 5),
             debug_dir=debug_dir,
+            interface=domestic_interface(config),
         )
         succeeded = True
         return CaptchaSolution(validate=validate, challenge=passed_challenge)
@@ -272,6 +290,46 @@ def _prune_debug_sessions(root: pathlib.Path) -> None:
             continue
 
 
+class _FallbackMatcher:
+    """专用九宫格分类模型判不出来时，回退通用 CLIP 视觉模型。
+
+    专用模型只有 90 个图标模板：图标不在模板库、或者九格里没有一格被预测成
+    目标类时，它会直接抛错或返回空选，整道题就废了（2026-12-13 / 12-15 都
+    撞上过）。这里兜底再尝试一次通用模型，只做补充，不改专用模型本身的判定。
+    """
+
+    def __init__(self, primary: Any, fallback_factory: Callable[[], Any],
+                 emit: Callable[[str], None] | None = None) -> None:
+        self.primary = primary
+        self._fallback_factory = fallback_factory
+        self._fallback: Any = None
+        self._lock = threading.Lock()
+        self._emit = emit
+
+    def _fallback_matcher(self) -> Any:
+        with self._lock:
+            if self._fallback is None:
+                self._fallback = self._fallback_factory()
+            return self._fallback
+
+    def pick_composite(self, picture: Any) -> tuple[list[int], list[float]]:
+        from .geetest import classifier, nine
+
+        reason = ""
+        try:
+            selected, scores = self.primary.pick_composite(picture)
+        except classifier.ClassifierUnavailable as exc:
+            selected, scores = [], []
+            reason = str(exc) or "专用模型无法判定"
+        if selected:
+            return selected, scores
+        if self._emit:
+            self._emit(f"专用分类模型无法判定（{reason or '无命中目标格'}），先用通用视觉模型兜底")
+        matcher = self._fallback_matcher()
+        icon, tiles = nine.split_composite(picture)
+        return matcher.pick(icon, tiles)
+
+
 def _local_matcher(channel: dict[str, Any], emit: Callable[[str], None] | None) -> Any:
     global _LOCAL_MATCHER
     # 加锁：避免重叠任务重复加载模型。
@@ -288,7 +346,15 @@ def _local_matcher(channel: dict[str, Any], emit: Callable[[str], None] | None) 
                     path = classifier.ensure_model(emit=emit)
                     if emit:
                         emit("正在加载极验九宫格专用分类模型")
-                    _LOCAL_MATCHER = classifier.TileClassifier(path)
+                    specialist = classifier.TileClassifier(path)
+
+                    def fallback_factory() -> Any:
+                        fallback_path = nine.ensure_model(nine.model_path(), emit=emit)
+                        if emit:
+                            emit("正在加载本地视觉模型")
+                        return nine.TileMatcher(fallback_path)
+
+                    _LOCAL_MATCHER = _FallbackMatcher(specialist, fallback_factory, emit)
                     return _LOCAL_MATCHER
                 except Exception as exc:
                     if emit:

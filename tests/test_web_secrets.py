@@ -2,7 +2,7 @@
 """P4：/api/config 不能明文回传凭证，但保存配置又不能把凭证冲掉。
 
 现状（web.py:254-256 + 1022-1024）：GET /api/config 原样深拷贝 self.config，
-里面既有 web.password 的 sha256，也有账号 cookie/stoken/mid 和云游戏 token。
+里面既有 web.password 的哈希，也有账号 cookie/stoken/mid 和云游戏 token。
 同文件 web.py:932-981 已经写了脱敏工具，却只用在日志上。
 
 配套要求：前端是「取出再整体 POST 回去」的模型，
@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import copy
 import json
+import secrets
 import unittest
 
 from miyouqian.service.web import WebApp, hash_password, public_config, restore_masked_secrets
@@ -22,7 +23,7 @@ SECRET_COOKIE = "COOKIE-SECRET-VALUE"
 SECRET_STOKEN = "STOKEN-SECRET-VALUE"
 SECRET_MID = "MID-SECRET-VALUE"
 SECRET_CLOUD = "CLOUD-TOKEN-SECRET"
-REAL_PASSWORD = "hunter2xy"
+REAL_PASSWORD = secrets.token_urlsafe(16)
 
 
 class ConfigSecretsTest(IsolatedConfigTest):
@@ -50,7 +51,7 @@ class ConfigSecretsTest(IsolatedConfigTest):
         payload = app.get_config()
         self.assertFalse(
             payload["web"].get("password"),
-            "/api/config 回传了 web.password（sha256 可离线爆破）",
+            "/api/config 回传了 web.password",
         )
 
     def test_account_credentials_are_masked(self) -> None:
@@ -73,11 +74,12 @@ class ConfigSecretsTest(IsolatedConfigTest):
     # --- 保存时不能冲掉 ---------------------------------------------------
     def test_saving_masked_payload_keeps_password(self) -> None:
         app = self._app()
+        original_hash = app.config["web"]["password"]
         payload = app.get_config()
         payload["features"]["bbs_tasks"] = True
         app.set_config(payload)
         self.assertTrue(app.password_is_set, "保存配置把 web.password 冲空了")
-        self.assertEqual(app.config["web"]["password"], hash_password(REAL_PASSWORD))
+        self.assertEqual(app.config["web"]["password"], original_hash)
 
     def test_saving_masked_payload_keeps_credentials(self) -> None:
         app = self._app()

@@ -106,9 +106,10 @@ wheels = [
 
 [[package]]
 name = "myq"
-version = "0.1.0"
+version = "0.1.2"
 source = { virtual = "." }
 dependencies = [
+    { name = "httpcore" },
     { name = "httpx" },
     { name = "loguru" },
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.tuna.tsinghua.edu.cn/simple" }, marker = "python_full_version < '3.12'" },
@@ -123,6 +124,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
+    { name = "httpcore", specifier = ">=1,<2" },
     { name = "httpx", specifier = ">=0.27.0" },
     { name = "loguru", specifier = ">=0.7.2" },
     { name = "numpy", specifier = ">=1.24" },

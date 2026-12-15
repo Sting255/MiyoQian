@@ -163,11 +163,11 @@ class ExchangeNeedCaptchaTest(unittest.TestCase):
         self.assertEqual(calls, 1, "触发验证码后还在继续重试")
         self.assertFalse(result["ok"])
 
-    def test_other_errors_still_retry(self) -> None:
+    def test_explicit_retryable_failure_still_retries(self) -> None:
         _result, calls = self._exchange([
-            {"ok": False, "retcode": 1001, "message": "库存不足"},
+            {"ok": False, "retcode": 1001, "message": "库存不足", "retryable": True},
         ])
-        self.assertGreater(calls, 2, "普通失败应当继续重试")
+        self.assertGreater(calls, 2, "明确可重试的失败应当继续重试")
 
     def test_exchange_marks_captcha_retcode(self) -> None:
         from miyouqian import constants as c
@@ -265,17 +265,6 @@ class DebugDirTest(unittest.TestCase):
 
         self.assertIn("debug_dir", captured)
         self.assertIn("captcha_debug", str(captured["debug_dir"]))
-
-
-class LoginAccountDataTest(unittest.TestCase):
-    """非草稿账号登录成功后，凭证已经落盘，不该再往 /api/status 里回传。"""
-
-    def test_account_data_only_exposed_for_drafts(self) -> None:
-        source = pathlib.Path(web_mod.__file__).read_text(encoding="utf-8")
-        marker = 'account_data"] = account_data'
-        self.assertIn(marker, source, "登录成功后没有回传 account_data（草稿账号需要它）")
-        window = source[max(0, source.index(marker) - 700): source.index(marker)]
-        self.assertIn("if draft:", window, "回传 account_data 时没有按草稿与否做判断")
 
 
 class UnwritableDebugDirTest(unittest.TestCase):

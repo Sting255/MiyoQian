@@ -72,12 +72,12 @@ class ExpiredLoginTest(unittest.TestCase):
             def get_json(self, url, **kwargs):
                 if url == c.ACCOUNT_ROLES_URL:
                     return roles
+                if url == c.GAMES["genshin"]["info_url"]:
+                    return {"retcode": 0, "data": {"is_sign": True, "total_sign_day": 1}}
                 return {"retcode": 0, "data": {"awards": [{"name": "矿", "cnt": 3}]}}
 
             def post_json(self, url, **kwargs):
-                if "info" in url:
-                    return {"retcode": 0, "data": {"is_sign": True, "total_sign_day": 1}}
-                return {"retcode": 0, "data": {"success": 0}}
+                raise AssertionError("已签到角色不应再提交签到")
 
         with mock.patch.object(games_mod, "refresh_cookie_token", lambda *a, **k: False):
             lines = GameCheckin(SignedClient(), config, {"name": "A", "cookie": "x"}).run()

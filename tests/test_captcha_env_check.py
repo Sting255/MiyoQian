@@ -116,19 +116,24 @@ class CaptchaEnvCheckTest(IsolatedConfigTest):
     def test_headless_follows_local_channel_config(self) -> None:
         captured: dict = {}
 
-        def fake_self_check(headless: bool = True) -> dict:
+        def fake_self_check(headless: bool = True, interface: int | None = None) -> dict:
             captured["headless"] = headless
+            captured["interface"] = interface
             return {"ok": True, "browser": "x", "seconds": 0.1}
 
         with mock.patch.object(web_mod, "captcha_self_check", fake_self_check):
             self.app.check_captcha_env()
         self.assertTrue(captured["headless"])
+        self.assertIsNone(captured["interface"])
 
+        # 配了国内专用网卡时，环境自检也要从同一张网卡出去
         with self.app.lock:
             self.app.config["captcha"]["channels"][0]["headless"] = False
+            self.app.config["ip_guard"]["domestic_interface"] = 9
         with mock.patch.object(web_mod, "captcha_self_check", fake_self_check):
             self.app.check_captcha_env()
         self.assertFalse(captured["headless"])
+        self.assertEqual(captured["interface"], 9)
 
 
 class CaptchaCheckFrontendTest(unittest.TestCase):

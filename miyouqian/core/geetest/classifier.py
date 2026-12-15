@@ -6,9 +6,9 @@ from __future__ import annotations
 import pathlib
 import time
 import urllib.parse
-import urllib.request
 from typing import Callable
 
+import httpx
 import numpy as np
 from PIL import Image
 
@@ -49,14 +49,17 @@ def ensure_model(
     temporary = target.with_suffix(target.suffix + ".part")
     received = 0
     try:
-        request = urllib.request.Request(MODEL_URL, headers={"user-agent": "myq/1.0"})
         deadline = time.monotonic() + 600
-        with urllib.request.urlopen(request, timeout=60) as response, temporary.open("wb") as handle:
-            while chunk := response.read(1024 * 512):
-                received += len(chunk)
-                if received > MODEL_MAX_BYTES or time.monotonic() > deadline:
-                    raise ClassifierUnavailable("分类模型下载超限或超时")
-                handle.write(chunk)
+        with httpx.Client(timeout=httpx.Timeout(60.0), follow_redirects=True) as client:
+            with client.stream("GET", MODEL_URL, headers={"user-agent": "myq/1.0"}) as response:
+                if response.status_code != 200:
+                    raise ClassifierUnavailable(f"分类模型下载失败: HTTP {response.status_code}")
+                with temporary.open("wb") as handle:
+                    for chunk in response.iter_bytes(1024 * 512):
+                        received += len(chunk)
+                        if received > MODEL_MAX_BYTES or time.monotonic() > deadline:
+                            raise ClassifierUnavailable("分类模型下载超限或超时")
+                        handle.write(chunk)
         if received < MODEL_MIN_BYTES:
             raise ClassifierUnavailable("分类模型下载不完整")
     except BaseException:

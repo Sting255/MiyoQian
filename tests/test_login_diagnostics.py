@@ -35,6 +35,7 @@ class HttpErrorRedactionTest(unittest.TestCase):
                 params={"stoken": "st-secret"},
             )
         message = str(raised.exception)
+        self.assertTrue(raised.exception.retryable)
         self.assertIn("https://example.test/token", message)
         self.assertIn("HTTP 503", message)
         self.assertNotIn("@", message)
@@ -51,6 +52,15 @@ class HttpErrorRedactionTest(unittest.TestCase):
             client.get_json("https://example.test/token", params={"stoken": "transport-secret"})
         self.assertIn("ConnectError", str(raised.exception))
         self.assertNotIn("transport-secret", str(raised.exception))
+        self.assertTrue(raised.exception.retryable)
+
+    def test_rate_limit_and_ordinary_http_errors_do_not_enable_read_retry(self):
+        for code in (400, 401, 429, 500):
+            with self.subTest(code=code):
+                client = self._client(lambda request: httpx.Response(code, json={}))
+                with self.assertRaises(ApiError) as raised:
+                    client.get_json("https://example.test")
+                self.assertFalse(raised.exception.retryable)
 
     def test_invalid_json_and_shape_do_not_echo_query_or_fragment(self):
         for content in (b"not JSON", b"[]"):
@@ -71,13 +81,21 @@ class LoginDiagnosticsTest(IsolatedConfigTest):
                                "stoken": "old-stoken", "mid": "old-mid"}]
         self.write_config(config)
         self.app = web_mod.WebApp(self.config_path)
+        device = mock.patch.object(self.app, "_login_device", return_value=self.app.config["device"])
+        device.start()
+        self.addCleanup(device.stop)
+
+    def send_captcha(self, login):
+        login.return_value.create_captcha.return_value = {"action_type": "test-action"}
+        return self.app.send_login_captcha(0, "13800000000")['attempt_id']
 
     def test_failed_sms_verification_logs_stage_and_preserves_credentials(self):
         before = self.credentials_path.read_bytes()
         with mock.patch.object(web_mod, "ApiClient"), mock.patch.object(web_mod, "CaptchaLogin") as login:
+            attempt_id = self.send_captcha(login)
             login.return_value.login_by_mobile_captcha.side_effect = RuntimeError("验证码不正确")
             with self.assertRaisesRegex(RuntimeError, "验证码不正确"):
-                self.app.complete_login_captcha(0, "13800000000", "123456", "test-action")
+                self.app.complete_login_captcha(0, "13800000000", "123456", "test-action", attempt_id=attempt_id)
         self.assertEqual(self.credentials_path.read_bytes(), before)
         self.assertFalse(self.app.login_state["running"])
         self.assertIn("校验短信验证码", self.app.logs[-1])
@@ -86,12 +104,13 @@ class LoginDiagnosticsTest(IsolatedConfigTest):
         before = self.credentials_path.read_bytes()
         with mock.patch.object(web_mod, "ApiClient"), mock.patch.object(web_mod, "CaptchaLogin") as login, \
                 mock.patch.object(web_mod.webcookie, "fetch_web_cookies") as fetch:
+            attempt_id = self.send_captcha(login)
             login.return_value.login_by_mobile_captcha.return_value = {
                 "stuid": "100000001", "stoken": "partial-stoken", "mid": "partial-mid",
             }
             fetch.side_effect = webcookie.WebCookieError("确认登录失败: retcode=-3101 message=拒绝")
             with self.assertRaisesRegex(RuntimeError, "-3101"):
-                self.app.complete_login_captcha(0, "13800000000", "123456", "test-action")
+                self.app.complete_login_captcha(0, "13800000000", "123456", "test-action", attempt_id=attempt_id)
         self.assertEqual(self.credentials_path.read_bytes(), before)
         self.assertEqual(self.app.config["accounts"][0]["stoken"], "old-stoken")
         self.assertFalse(self.app.login_state["running"])
@@ -103,10 +122,11 @@ class LoginDiagnosticsTest(IsolatedConfigTest):
         web = {"cookie_token_v2": "WEB-CT", "ltoken_v2": "WEB-LT", "account_mid_v2": "new-mid"}
         with mock.patch.object(web_mod, "ApiClient"), mock.patch.object(web_mod, "CaptchaLogin") as login, \
                 mock.patch.object(web_mod.webcookie, "fetch_web_cookies", return_value=web):
+            attempt_id = self.send_captcha(login)
             login.return_value.login_by_mobile_captcha.return_value = {
                 "stuid": "100000001", "stoken": "new-stoken", "mid": "new-mid",
             }
-            self.app.complete_login_captcha(0, "13800000000", "123456", "test-action")
+            self.app.complete_login_captcha(0, "13800000000", "123456", "test-action", attempt_id=attempt_id)
         account = self.app.config["accounts"][0]
         self.assertEqual(account["stoken"], "new-stoken")
         self.assertIn("cookie_token_v2=WEB-CT", account["cookie"])

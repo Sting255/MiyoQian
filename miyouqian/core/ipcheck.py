@@ -20,9 +20,11 @@ from typing import Any, Iterable
 
 import httpx
 
+from .domestic import DOMESTIC_IP_URL, DomesticTransport
+
 # 国内链路探测接口：这些站点的流量通常走直连（代理规则里多是中国大陆直连）
 DOMESTIC_ENDPOINTS: tuple[str, ...] = (
-    "https://myip.ipip.net",
+    DOMESTIC_IP_URL,
     "https://ip.3322.net",
     "https://www.taobao.com/help/getip.php",
 )
@@ -199,7 +201,7 @@ def classify(location: IpLocation) -> bool | None:
     return None
 
 
-def _probe_one(client: httpx.Client, url: str) -> IpLocation | None:
+def _probe_one(client: httpx.Client, url: str, *, enrich: bool = True) -> IpLocation | None:
     """查单个接口，拿到 IP 就返回，否则返回 None。"""
     try:
         response = client.get(url, headers=REQUEST_HEADERS)
@@ -211,9 +213,21 @@ def _probe_one(client: httpx.Client, url: str) -> IpLocation | None:
     if not location.ip:
         return None
     location.source = url
-    if not location.country_code and not location.region:
+    if enrich and not location.country_code and not location.region:
         _enrich(client, location)
     return location
+
+
+def probe_domestic_interface(interface: int, timeout: float = 8.0) -> LinkReport:
+    """用签到同一张网卡核验中国大陆出口。"""
+    with httpx.Client(
+        transport=DomesticTransport(interface), timeout=timeout, trust_env=False,
+    ) as client:
+        location = _probe_one(client, DOMESTIC_IP_URL, enrich=False)
+    if location is None:
+        location = IpLocation(error=f"网卡 {interface} 的国内出口查询失败")
+    location.channel = "domestic"
+    return LinkReport(domestic=location)
 
 
 def probe_links(

@@ -51,9 +51,57 @@ class SpecialistClassifierTest(unittest.TestCase):
              mock.patch.object(classifier, "TileClassifier", return_value=expected) as specialist, \
              mock.patch.object(nine, "ensure_model") as clip:
             actual = captcha._local_matcher({"provider": "local"}, None)
-        self.assertIs(actual, expected)
+        self.assertIs(actual.primary, expected)
         specialist.assert_called_once_with(folder / "specialist.onnx")
         clip.assert_not_called()
+
+    def test_specialist_miss_falls_back_to_clip(self) -> None:
+        class Specialist:
+            def pick_composite(self, picture):
+                raise classifier.ClassifierUnavailable("提示图标不在已知模板库中")
+
+        class ClipMatcher:
+            def __init__(self):
+                self.calls = 0
+
+            def pick(self, icon, tiles):
+                self.calls += 1
+                return [1, 4], [0.9, 0.8]
+
+        clip = ClipMatcher()
+        messages: list[str] = []
+        matcher = captcha._FallbackMatcher(Specialist(), lambda: clip, messages.append)
+        picture = Image.new("RGB", (344, 384), "white")
+        selected, scores = matcher.pick_composite(picture)
+        self.assertEqual(selected, [1, 4])
+        self.assertEqual(clip.calls, 1)
+        self.assertTrue(any("兜底" in message for message in messages), messages)
+
+    def test_specialist_empty_selection_falls_back(self) -> None:
+        class Specialist:
+            def pick_composite(self, picture):
+                return [], [0.0] * 9
+
+        class ClipMatcher:
+            def pick(self, icon, tiles):
+                return [0], [0.7]
+
+        messages: list[str] = []
+        matcher = captcha._FallbackMatcher(Specialist(), lambda: ClipMatcher(), messages.append)
+        picture = Image.new("RGB", (344, 384), "white")
+        self.assertEqual(matcher.pick_composite(picture), ([0], [0.7]))
+        self.assertTrue(any("兜底" in message for message in messages), messages)
+
+    def test_specialist_hit_does_not_load_clip(self) -> None:
+        class Specialist:
+            def pick_composite(self, picture):
+                return [3], [0.95]
+
+        def factory():
+            raise AssertionError("专用模型命中时不应加载通用模型")
+
+        matcher = captcha._FallbackMatcher(Specialist(), factory)
+        self.assertEqual(matcher.pick_composite(Image.new("RGB", (344, 384))), ([3], [0.95]))
 
     def test_custom_model_path_preserves_clip_behavior(self) -> None:
         folder = make_case_dir()

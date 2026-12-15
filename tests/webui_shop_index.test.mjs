@@ -126,6 +126,35 @@ check("点击处理走 guard，不再直接 shopGoods[下标]", () => {
   assert.match(src, /shopGoodByCardIndex\(button\.dataset\.shopNow\)/);
 });
 
+check("名称、状态和个人筛选可组合，排序后的第二张卡仍对应原商品", () => {
+  const filter = new Function("goods", "options", `
+    const isShopGoodSoldOut = good => good.sold_out;
+    const canShopGoodExchangeNow = good => !good.sold_out;
+    ${extractFunction("nextShopStart")}
+    ${extractFunction("filterShopGoods")}
+    return filterShopGoods(goods, options);
+  `);
+  const goods = [
+    { goods_id: "first", goods_name: "换购 A", price: 40, sold_out: true, next_exchange_timestamp: 300, next_stock: "5" },
+    { goods_id: "second", goods_name: "换购 B", price: 20, sold_out: true, next_exchange_timestamp: 200, next_stock: "3" },
+    { goods_id: "third", goods_name: "换购 C", price: 0, price_known: false, sold_out: true, next_exchange_timestamp: 250, next_stock: "未知" },
+    { goods_id: "fourth", goods_name: "其他", price: 10, sold_out: false },
+  ];
+  const options = {
+    query: "换购", status: "sold_out", personal: "affordable", sort: "price-asc",
+    planned: new Set(["first"]), now: 100,
+    balanceDelta: good => good.price_known === false ? null : 40 - good.price,
+  };
+  const { goods: filtered, unknownBalanceCount } = filter(goods, options);
+  assert.deepEqual(filtered.map(good => good.goods_id), ["second", "first"]);
+  assert.equal(factory(goods, filtered[1]), 0);
+  assert.equal(unknownBalanceCount, 1);
+  assert.deepEqual(filter(goods, {...options, personal: "planned"}).goods, [goods[0]]);
+  assert.deepEqual(filter(goods, {...options, personal: "", status: "restock", sort: "next"}).goods, [goods[1], goods[0]]);
+  assert.deepEqual(filter(goods, {...options, personal: "", sort: "price-desc"}).goods, [goods[0], goods[1], goods[2]]);
+  assert.deepEqual(filter(goods, {...options, balanceDelta: () => null}), {goods: [], unknownBalanceCount: 3});
+});
+
 if (failures) {
   console.error(`\n${failures} 个检查未通过`);
   process.exit(1);

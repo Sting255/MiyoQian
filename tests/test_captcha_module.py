@@ -37,6 +37,7 @@ def make_browser(port: int = 45678, proc: mock.Mock | None = None) -> gb.Browser
     instance.server = None
     instance.page = None
     instance.headless = True
+    instance.proxy = None
     return instance
 
 

@@ -50,6 +50,24 @@ class _Ctx:
 
 
 class ResumeStateTest(unittest.TestCase):
+    def test_stable_progress_follows_reorder_and_legacy_progress_requires_review(self) -> None:
+        config = make_config(accounts=["A", "B"], time="00:00")
+        config["accounts"][0]["account_id"] = "first"
+        config["accounts"][1]["account_id"] = "second"
+        today = datetime.now().date().isoformat()
+        self.write_state(date=today, finished=False, accounts_done=["id:first"],
+                         accounts_attempts={"id:second": 2})
+        config["accounts"].reverse()
+        config["accounts"][1]["name"] = "renamed"
+        scheduler = self.make_scheduler(config)
+        self.assertEqual(scheduler._exhausted_accounts(), {"id:second"})
+        self.assertFalse(scheduler._should_catch_up())
+        scheduler._state["accounts_done"] = ["1|A"]
+        self.assertTrue(scheduler.status()["migration_notice"])
+        self.assertFalse(scheduler.run_now(resume=True))
+        scheduler._state_started()
+        self.assertFalse(scheduler.status()["migration_notice"])
+
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(prefix="myq-resume-")
         self.addCleanup(self._tmp.cleanup)
@@ -178,7 +196,10 @@ class ResumeRunnerTest(IsolatedConfigTest):
     ) -> tuple[list[str], list[str], list[float], list[str]]:
         config = base_config()
         # names 允许重复：同名的两个账号要能真的配出两个来
-        config["accounts"] = [{"name": name} for name in (names or list(behaviours))]
+        config["accounts"] = [
+            {"name": name, "account_id": f"test-account-{index}"}
+            for index, name in enumerate(names or list(behaviours), start=1)
+        ]
         config["account_gap"] = {"enable": True, "min_minutes": gap_minutes, "max_minutes": gap_minutes}
         self.write_config(config)
 
@@ -204,7 +225,7 @@ class ResumeRunnerTest(IsolatedConfigTest):
             mock.patch.object(runner, "GameCheckin", FakeGameCheckin),
             mock.patch.object(runner, "ApiClient", _ctx),
             mock.patch.object(runner, "ensure_mainland_ip", lambda *a, **k: ip_calls.pop(0) if ip_calls else True),
-            mock.patch.object(runner, "save_config", lambda *a, **k: None),
+            mock.patch.object(runner, "persist_task_credentials", lambda *a, **k: None),
         ):
             lines = runner.run_tasks(
                 load_config(self.config_path),
@@ -216,9 +237,9 @@ class ResumeRunnerTest(IsolatedConfigTest):
         return lines, attempted, waited, done
 
     def test_skipped_account_is_not_executed(self) -> None:
-        _, attempted, _, done = self._run({"大号": [], "小号": []}, skip={"1|大号"})
+        _, attempted, _, done = self._run({"大号": [], "小号": []}, skip={"id:test-account-1"})
         self.assertEqual(attempted, ["小号"])
-        self.assertEqual(done, ["2|小号"])
+        self.assertEqual(done, ["id:test-account-2"])
 
     def test_old_name_only_progress_never_skips(self) -> None:
         # 旧格式（纯名字）的进度键对不上新键 -> 只能重跑，绝不能误跳过
@@ -228,14 +249,14 @@ class ResumeRunnerTest(IsolatedConfigTest):
     def test_same_name_accounts_do_not_shadow_each_other(self) -> None:
         # 账号名会被截断且不校验唯一，两个「小号」不能互相顶掉
         _, attempted, _, done = self._run(
-            {"小号": []}, names=["小号", "小号"], skip={"1|小号"}, gap_minutes=0
+            {"小号": []}, names=["小号", "小号"], skip={"id:test-account-1"}, gap_minutes=0
         )
         self.assertEqual(attempted, ["小号"], "被跳过的只是第一个同名账号")
-        self.assertEqual(done, ["2|小号"])
+        self.assertEqual(done, ["id:test-account-2"])
 
     def test_first_executed_account_does_not_wait(self) -> None:
         # 补跑时第一个真正执行的账号不能再等 1~2 小时
-        _, _, waited, _ = self._run({"大号": [], "小号": []}, skip={"1|大号"})
+        _, _, waited, _ = self._run({"大号": [], "小号": []}, skip={"id:test-account-1"})
         self.assertEqual(waited, [], "补跑的第一个实际账号不该等待")
 
     def test_ip_gate_does_not_take_an_execution_slot(self) -> None:
@@ -252,20 +273,20 @@ class ResumeRunnerTest(IsolatedConfigTest):
         self.assertEqual(waited, [1200.0], "B、C 之间只该等一次")
 
     def test_gap_applies_between_executed_accounts_only(self) -> None:
-        _, attempted, waited, _ = self._run({"大号": [], "小号": []}, skip={"1|大号", "2|小号"}, gap_minutes=0)
+        _, attempted, waited, _ = self._run({"大号": [], "小号": []}, skip={"id:test-account-1", "id:test-account-2"}, gap_minutes=0)
         self.assertEqual(attempted, [])
         self.assertEqual(waited, [], "全部跳过时不应等待")
-        _, _, waited2, _ = self._run({"A": [], "B": [], "C": []}, skip={"1|A"})
+        _, _, waited2, _ = self._run({"A": [], "B": [], "C": []}, skip={"id:test-account-1"})
         self.assertEqual(waited2, [1200.0], "B、C 之间应该只等一次")
 
     def test_skip_notice_is_logged(self) -> None:
-        lines, _, _, _ = self._run({"大号": [], "小号": []}, skip={"1|大号"})
+        lines, _, _, _ = self._run({"大号": [], "小号": []}, skip={"id:test-account-1"})
         joined = "\n".join(lines)
         self.assertIn("账号 大号 今天已完成，跳过", joined)
         self.assertIn("账号 2/2: 小号", joined)
 
     def test_all_skipped_says_no_need_to_resume(self) -> None:
-        lines, _, _, _ = self._run({"大号": [], "小号": []}, skip={"1|大号", "2|小号"})
+        lines, _, _, _ = self._run({"大号": [], "小号": []}, skip={"id:test-account-1", "id:test-account-2"})
         self.assertIn("# 今天所有账号均已完成，无需补跑", lines)
 
     def test_all_skipped_notice_is_not_printed_when_stopped(self) -> None:
@@ -278,13 +299,13 @@ class ResumeRunnerTest(IsolatedConfigTest):
         with (
             mock.patch.object(runner, "ApiClient", _ctx),
             mock.patch.object(runner, "ensure_mainland_ip", lambda *a, **k: True),
-            mock.patch.object(runner, "save_config", lambda *a, **k: None),
+            mock.patch.object(runner, "persist_task_credentials", lambda *a, **k: None),
         ):
             lines = runner.run_tasks(
                 load_config(self.config_path),
                 str(self.config_path),
                 stop_event=stop,
-                skip_accounts={"1|大号"},
+                skip_accounts={"id:test-account-1"},
             )
         self.assertTrue(any("已停止" in line for line in lines), lines)
         self.assertNotIn("# 今天所有账号均已完成，无需补跑", lines)
@@ -296,15 +317,15 @@ class ResumeRunnerTest(IsolatedConfigTest):
             {"大号": ApiError("超时"), "小号": []}, gap_minutes=0, failed=failed
         )
         self.assertEqual(attempted, ["大号", "小号"])
-        self.assertEqual(done, ["2|小号"])
-        self.assertEqual(failed, ["1|大号"], "崩溃的账号要报给调度器，否则整轮会被当成已跑完")
+        self.assertEqual(done, ["id:test-account-2"])
+        self.assertEqual(failed, ["id:test-account-1"], "崩溃的账号要报给调度器，否则整轮会被当成已跑完")
 
     def test_crashed_account_is_retried_without_waiting(self) -> None:
         # 崩一次后，下一轮只补跑它，且它是第一个实际执行的账号 -> 不等待
         _, _, _, done = self._run({"大号": ApiError("超时"), "小号": []}, gap_minutes=0)
-        self.assertEqual(done, ["2|小号"])
+        self.assertEqual(done, ["id:test-account-2"])
         failed: list[str] = []
-        _, attempted, waited, _ = self._run({"大号": [], "小号": []}, skip={"2|小号"}, failed=failed)
+        _, attempted, waited, _ = self._run({"大号": [], "小号": []}, skip={"id:test-account-2"}, failed=failed)
         self.assertEqual(attempted, ["大号"])
         self.assertEqual(waited, [], "补试崩掉的账号不该再等 1~2 小时")
         self.assertEqual(failed, [])
@@ -313,7 +334,7 @@ class ResumeRunnerTest(IsolatedConfigTest):
         # 剩余账号全被出口 IP 挡下：一个都没签，不能打「全部已完成」
         failed: list[str] = []
         lines, attempted, _, done = self._run(
-            {"大号": [], "小号": []}, skip={"1|大号"}, ip_results=[False], failed=failed
+            {"大号": [], "小号": []}, skip={"id:test-account-1"}, ip_results=[False], failed=failed
         )
         self.assertEqual(attempted, [])
         self.assertEqual(done, [])
@@ -328,7 +349,7 @@ class ResumeRunnerTest(IsolatedConfigTest):
 
     def test_manual_run_reports_done_in_order(self) -> None:
         _, _, _, done = self._run({"A": [], "B": []}, gap_minutes=0)
-        self.assertEqual(done, ["1|A", "2|B"])
+        self.assertEqual(done, ["id:test-account-1", "id:test-account-2"])
 
 
 class UnfinishedRunTest(unittest.TestCase):

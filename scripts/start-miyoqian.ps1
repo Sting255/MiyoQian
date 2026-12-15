@@ -70,19 +70,40 @@ $stderrLog = Join-Path $logsDir 'autostart.err.log'
 
 # The console writes the port it actually bound into data/runtime.json, because
 # the configured port may be taken and the console then falls back to another one.
-$runtimeFile = Join-Path $projectDir 'data\runtime.json'
+$configFile = Join-Path $projectDir 'config.yaml'
+$projectPython = Join-Path $projectDir '.venv\Scripts\python.exe'
+$script:runtimeFile = Join-Path $projectDir 'data\runtime.json'
+$script:configStamp = $null
 
 function Get-RuntimeInfo {
-    # Returns the parsed runtime file, or $null when it is missing or unreadable.
-    if (-not (Test-Path -LiteralPath $runtimeFile)) { return $null }
     try {
-        return (Get-Content -LiteralPath $runtimeFile -Raw -ErrorAction Stop) | ConvertFrom-Json
+        # Read only the storage location. Loading the full app config can migrate files.
+        if ((Test-Path -LiteralPath $configFile) -and (Test-Path -LiteralPath $projectPython)) {
+            $stamp = (Get-Item -LiteralPath $configFile).LastWriteTimeUtc.Ticks
+            if ($stamp -ne $script:configStamp) {
+                $lookup = @'
+import pathlib, sys, yaml
+path = pathlib.Path(sys.argv[1])
+settings = yaml.safe_load(path.read_text(encoding='utf-8')) or {}
+directory = (settings.get('storage') or {}).get('data_dir') or 'data'
+print((path.parent / str(directory) / 'runtime.json').resolve())
+'@
+                $candidate = & $projectPython -I -B -X utf8 -c $lookup $configFile 2>$null
+                if ($LASTEXITCODE -ne 0 -or -not $candidate) { return $null }
+                $script:runtimeFile = $candidate
+                $script:configStamp = $stamp
+            }
+        }
+        if (-not (Test-Path -LiteralPath $script:runtimeFile)) { return $null }
+        $info = Get-Content -LiteralPath $script:runtimeFile -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($info.app -ne 'miyouqian' -or $info.config_path -ne $configFile) { return $null }
+        return $info
     } catch {
         return $null
     }
 }
 
-function Test-PingOk([int]$port) {
+function Test-PingOk([int]$port, [int]$expectedProcessId) {
     # Ask the port who it is, instead of only asking "is anything listening".
     # A hard-killed console leaves runtime.json behind; if another program then
     # grabs that port, a listen-only check would keep the watchdog asleep forever
@@ -90,7 +111,7 @@ function Test-PingOk([int]$port) {
     if (-not $port) { return $false }
     try {
         $ping = Invoke-RestMethod -Uri "http://127.0.0.1:$port/api/ping" -TimeoutSec 2 -ErrorAction Stop
-        return ($ping.app -eq 'miyouqian')
+        return ($ping.app -eq 'miyouqian' -and $expectedProcessId -gt 0 -and $ping.pid -eq $expectedProcessId)
     } catch {
         return $false
     }
@@ -104,7 +125,7 @@ function Test-ServiceUp {
     $info = Get-RuntimeInfo
     if ($null -ne $info) {
         # 1. The console answers on its recorded port and says it is us.
-        if (Test-PingOk ([int]$info.port)) { return $true }
+        if (Test-PingOk ([int]$info.port) ([int]$info.pid)) { return $true }
         # 2. Startup window: the recorded pid is alive and is a main.py process, but
         #    the port is not bound yet. Also covers a console whose HTTP is wedged:
         #    we prefer "do not start a second one" over "restart".

@@ -15,8 +15,11 @@ from ..core.http import ApiClient
 
 EmitFn = Callable[[str], None]
 BJT = timezone(timedelta(hours=8))
+MAX_GOODS_TIMESTAMP = datetime(9999, 12, 31, tzinfo=BJT).timestamp()
 # 兑换接口返回这些码表示「要求人机验证」：重试没用，应当立刻停手
 CAPTCHA_RETCODES = (1034,)
+EXCHANGE_RETRYABLE_FAILURES = {(1001, "库存不足")}
+EXCHANGE_LOGIN_FAILURES = {-100, -101}
 
 
 class ShopExchange:
@@ -127,6 +130,8 @@ class ShopExchange:
             headers=self._account_headers(host="api-takumi.mihoyo.com", origin="https://webstatic.mihoyo.com"),
         )
         if data.get("retcode") != 0:
+            if data.get("retcode") in (-100, -101):
+                raise ValueError("米游社登录失效，请重新登录")
             raise ValueError(str(data.get("message") or "米游币余额获取失败"))
         raw = data.get("data") or {}
         return raw if isinstance(raw, dict) else {}
@@ -189,31 +194,39 @@ class ShopExchange:
             "exchange_num": 1,
         }
         address_id = str(plan.get("address_id") or "").strip()
-        if address_id:
+        if str(plan.get("type")) == "1" and address_id:
             body["address_id"] = address_id
         uid = str(plan.get("uid") or "").strip()
         region = str(plan.get("region") or "").strip()
         game_biz = str(plan.get("game_biz") or "").strip()
-        if uid and region and game_biz:
+        if str(plan.get("type")) == "2" and uid and region and game_biz:
             body.update({"uid": uid, "region": region, "game_biz": game_biz})
         started = time.time()
-        data = self.client.post_json(c.MALL_EXCHANGE_URL, json=body, headers=self._exchange_headers(plan))
-        retcode = data.get("retcode")
+        data = self.client.post_json(c.MALL_EXCHANGE_URL, json=body, headers=self._exchange_headers(plan),
+                                     follow_redirects=False)
+        code = data.get("retcode")
+        retcode = code if type(code) is int else None
         message = str(data.get("message") or "")
         ok = retcode == 0
+        need_captcha = retcode in CAPTCHA_RETCODES
+        retryable = (retcode, message.strip()) in EXCHANGE_RETRYABLE_FAILURES
+        uncertain = not (ok or need_captcha or retryable or retcode in EXCHANGE_LOGIN_FAILURES)
         result = {
             "ok": ok,
             "retcode": retcode,
-            # 触发人机验证时要把这件事标出来：继续重试既抢不到，又是在高频打接口
-            "need_captcha": retcode in CAPTCHA_RETCODES,
-            "message": message or ("兑换成功" if ok else "兑换失败"),
+            "need_captcha": need_captcha,
+            "retryable": retryable,
+            "uncertain": uncertain,
+            "message": ("接口未返回明确结果，请核对订单和扣币记录" if uncertain else
+                        message or ("兑换成功" if ok else "兑换失败")),
             "sent_at": datetime.fromtimestamp(started).isoformat(timespec="milliseconds"),
             "data": data.get("data") or {},
         }
         self._add(f"商品 {goods_id} 兑换请求返回: {result['message']}({retcode})")
         return result
 
-    def exchange_with_retry(self, plan: dict[str, Any], on_progress: Callable[[int, str], None] | None = None) -> dict[str, Any]:
+    def exchange_with_retry(self, plan: dict[str, Any], on_progress: Callable[[int, str], None] | None = None,
+                            *, can_submit: Callable[[], bool] | None = None) -> dict[str, Any]:
         from ..core.http import ApiError
 
         shop = self.config.get("shop_exchange", {})
@@ -224,30 +237,36 @@ class ShopExchange:
         last: dict[str, Any] = {}
         attempt = 0
         while True:
-            attempt += 1
-            self._add(f"正在发送第 {attempt} 次商品兑换请求")
+            next_attempt = attempt + 1
+            self._add(f"准备发送第 {next_attempt} 次商品兑换请求")
             if on_progress:
-                on_progress(attempt, "正在发送兑换请求")
+                on_progress(next_attempt, "准备发送兑换请求")
+            if can_submit is not None and not can_submit():
+                previous = f"，上次回执：{last['message']}" if last.get("message") else ""
+                return {**last, "ok": False, "retcode": last.get("retcode"), "attempt": attempt,
+                        "cancelled": True, "message": f"自动兑换已停止{previous}"}
+            attempt = next_attempt
             try:
                 last = self.exchange(plan)
             except ApiError as exc:
                 self._add(f"商品 {plan.get('goods_id', '')} 请求异常: {exc}")
-                last = {"ok": False, "retcode": None, "message": f"网络请求异常: {exc}", "data": {}}
+                return {"ok": False, "retcode": None, "uncertain": True, "attempt": attempt,
+                        "message": "请求结果待核对，请先在米游社检查订单和扣币记录", "data": {}}
             last["attempt"] = attempt
             if on_progress:
                 on_progress(attempt, f"{last.get('message', '')}({last.get('retcode')})")
             remaining = deadline - time.time()
-            if last.get("ok") or remaining <= 0:
-                return last
             if last.get("need_captcha"):
-                # 重试解决不了人机验证，只会把重试窗口烧完并高频打接口
                 self._add("兑换接口要求人机验证，无法自动处理，已停止重试")
+            if not last.get("retryable") or remaining <= 0:
                 return last
             # 两次请求之间等 0 ~ interval 秒的随机值：
             # 用户填多少就是「最多隔多少」（填 0.3 = 0~0.3 秒之间随便等），
             # 加随机是为了让节奏不像机器，而不是让用户去猜实际会等多久。
             sleep_seconds = random.uniform(0, interval) if interval > 0 else 0.0
             time.sleep(min(sleep_seconds, remaining))
+            if time.time() >= deadline:
+                return last
 
     def _goods_headers(self) -> dict[str, str]:
         return {
@@ -335,7 +354,7 @@ def shop_retry_interval(shop: dict[str, Any]) -> float:
 
 
 def needs_good_detail_time(raw: dict[str, Any]) -> bool:
-    if parse_int(raw.get("next_time"), 0) <= 0:
+    if not future_good_time(raw, "next_time"):
         return False
     if is_sold_out(raw):
         return False
@@ -344,26 +363,49 @@ def needs_good_detail_time(raw: dict[str, Any]) -> bool:
     return str(raw.get("status") or "") == "not_in_sell"
 
 
+def nonnegative_quantity(value: Any) -> int | None:
+    if isinstance(value, str):
+        value = value.strip()
+        if not value.isascii() or not value.isdecimal() or len(value) > 16:
+            return None
+        value = int(value)
+    if type(value) is int and 0 <= value <= 9007199254740991:
+        return value
+    return None
+
+
 def normalize_good(raw: dict[str, Any]) -> dict[str, Any]:
     exchange_ts = good_exchange_timestamp(raw)
     display_status = good_display_status(raw, exchange_ts)
-    stock = good_stock_text(raw, display_status)
+    stock = good_stock_text(raw)
     next_stock = good_next_stock_text(raw)
+    price = nonnegative_quantity(raw.get("price"))
+    product_type = parse_int(raw.get("type"), -1)
+    next_time = future_good_time(raw, "next_time")
+    sale_start = future_good_time(raw, "sale_start_time")
     return {
         "goods_id": str(raw.get("goods_id") or ""),
         "goods_name": str(raw.get("goods_name") or raw.get("name") or "未命名商品"),
-        "price": parse_int(raw.get("price"), 0),
+        "price": price if price is not None else 0,
+        "price_known": price is not None,
         "icon": str(raw.get("icon") or ""),
         "game_biz": str(raw.get("game_biz") or ""),
         "status": str(raw.get("status") or ""),
-        "type": parse_int(raw.get("type"), 0),
-        "unlimit": bool(raw.get("unlimit", False)),
+        "type": max(0, product_type),
+        "type_known": product_type in {0, 1, 2},
+        "unlimit": raw.get("unlimit") is True,
         "total": raw.get("total"),
         "next_num": raw.get("next_num"),
         "stock": stock,
+        "stock_status": good_stock_status(raw),
         "next_stock": next_stock,
+        "sale_start_timestamp": sale_start,
+        "sale_start_time": format_exchange_time(sale_start, raw, "scheduled") if sale_start else "",
+        "next_exchange_timestamp": next_time,
+        "next_exchange_time": format_exchange_time(next_time, raw, "sold_out_with_next") if next_time > 0 else "",
         "sold_out": is_sold_out(raw),
         "exchange_timestamp": exchange_ts,
+        "active_exchange_timestamp": active_good_time(raw),
         "exchange_time": format_exchange_time(exchange_ts, raw, display_status),
         "display_status": display_status,
         "limit": format_limit(raw),
@@ -383,18 +425,27 @@ def normalize_good(raw: dict[str, Any]) -> dict[str, Any]:
 
 
 def good_exchange_timestamp(raw: dict[str, Any]) -> int:
-    next_time = parse_int(raw.get("next_time"), 0)
+    next_time = future_good_time(raw, "next_time")
+    sale_start_time = future_good_time(raw, "sale_start_time")
     if is_sold_out(raw):
-        return next_time if next_time > 0 else 0
+        return next_time
     if str(raw.get("status") or "") == "online":
         return 0
-    sale_start_time = parse_int(raw.get("sale_start_time"), 0)
-    now_time = parse_int(raw.get("now_time"), int(time.time()))
-    if sale_start_time > 0 and now_time < sale_start_time and (next_time <= 0 or sale_start_time <= next_time):
-        return sale_start_time
-    if next_time > 0:
-        return next_time
-    return 0
+    return min((timestamp for timestamp in (sale_start_time, next_time) if timestamp), default=0)
+
+
+def active_good_time(raw: dict[str, Any]) -> int:
+    if str(raw.get("status") or "") != "online" or is_sold_out(raw):
+        return 0
+    now_time = nonnegative_quantity(raw.get("now_time")) or int(time.time())
+    timestamps = (nonnegative_quantity(raw.get(field)) or 0 for field in ("sale_start_time", "next_time"))
+    return max((timestamp for timestamp in timestamps if 0 < timestamp <= now_time), default=0)
+
+
+def future_good_time(raw: dict[str, Any], field: str) -> int:
+    timestamp = nonnegative_quantity(raw.get(field)) or 0
+    now_time = nonnegative_quantity(raw.get("now_time")) or int(time.time())
+    return timestamp if now_time < timestamp < MAX_GOODS_TIMESTAMP else 0
 
 
 def format_exchange_time(timestamp: int, raw: dict[str, Any], display_status: str = "") -> str:
@@ -410,40 +461,32 @@ def format_exchange_time(timestamp: int, raw: dict[str, Any], display_status: st
         return datetime.fromtimestamp(timestamp, BJT).strftime("%Y-%m-%d %H:%M:%S")
     if str(raw.get("status") or "") == "online":
         return "正在兑换"
-    if raw.get("unlimit"):
-        return "任何时间"
     return "未公布或已结束"
 
 
-def good_stock_text(raw: dict[str, Any], display_status: str = "") -> str:
-    if raw.get("unlimit"):
+def good_stock_text(raw: dict[str, Any]) -> str:
+    if raw.get("unlimit") is True:
         return "不限"
-    total = raw.get("total")
-    if total in (None, ""):
-        return good_next_stock_text(raw)
-    try:
-        return str(int(total))
-    except (TypeError, ValueError):
-        return str(total)
+    total = nonnegative_quantity(raw.get("total"))
+    return "未知" if total is None else str(total)
 
 
 def good_next_stock_text(raw: dict[str, Any]) -> str:
-    next_num = raw.get("next_num")
-    if next_num in (None, ""):
-        return "未知"
-    try:
-        return str(int(next_num))
-    except (TypeError, ValueError):
-        return str(next_num)
+    next_num = nonnegative_quantity(raw.get("next_num"))
+    return "未知" if next_num is None else str(next_num)
+
+
+def good_stock_status(raw: dict[str, Any]) -> str:
+    if raw.get("unlimit") is True:
+        return "unlimited"
+    total = nonnegative_quantity(raw.get("total"))
+    if total is None:
+        return "unknown"
+    return "sold_out" if total == 0 else "limited"
 
 
 def is_sold_out(raw: dict[str, Any]) -> bool:
-    if raw.get("unlimit"):
-        return False
-    total = raw.get("total")
-    if total not in (None, ""):
-        return parse_int(total, -1) <= 0
-    return parse_int(raw.get("next_num"), -1) <= 0
+    return good_stock_status(raw) == "sold_out"
 
 
 def good_display_status(raw: dict[str, Any], exchange_ts: int) -> str:
@@ -453,10 +496,8 @@ def good_display_status(raw: dict[str, Any], exchange_ts: int) -> str:
         return "sold_out_with_next"
     if sold_out:
         return "ended"
-    if raw.get("unlimit"):
-        return "always"
     if status == "online":
-        return "online"
+        return "always" if raw.get("unlimit") is True else "online"
     if exchange_ts > 0:
         return "scheduled"
     return status
@@ -470,17 +511,20 @@ def goods_sort_key(good: dict[str, Any]) -> tuple[int, int, int, str]:
 
 
 def format_limit(raw: dict[str, Any]) -> str:
-    current = parse_int(raw.get("account_exchange_num"), 0)
-    limit = parse_int(raw.get("account_cycle_limit"), 0)
+    limit = nonnegative_quantity(raw.get("account_cycle_limit"))
     cycle = str(raw.get("account_cycle_type") or "")
-    if cycle == "not_limit" or limit <= 0:
+    if cycle == "not_limit":
         return "不限购"
-    cycle_text = {"forever": "永久", "month": "每月"}.get(cycle, cycle or "周期")
-    return f"{cycle_text} {current}/{limit}"
+    if limit is None or limit == 0:
+        return "限购规则待确认"
+    cycle_text = {"forever": "永久", "month": "每月"}.get(cycle, "周期未明 · ")
+    return f"{cycle_text}限购 {limit} 件"
 
 
 def parse_int(value: Any, default: int = 0) -> int:
+    if isinstance(value, bool) or (isinstance(value, float) and not value.is_integer()):
+        return default
     try:
-        return int(float(value))
-    except (TypeError, ValueError):
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
         return default

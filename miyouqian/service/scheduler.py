@@ -11,7 +11,9 @@ import time
 from datetime import datetime, timedelta
 from typing import Any, Callable
 
+from ..core import notification_history
 from ..core.config import account_key
+from ..core.storage import atomic_write, file_lock
 from .notifier import send_push
 
 
@@ -44,8 +46,14 @@ class DailyScheduler:
         self._stop_run = threading.Event()
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
+        self._run_changed = threading.Condition(self._lock)
         self._running = False
+        self._scoped_running = False
+        self.run_source = "scheduled"
         self._next_run: datetime | None = None
+        self._waiting_jitter = False
+        self._heartbeat: datetime | None = None
+        self._state_write_error = False
         # 执行状态落盘，重启后「上次执行」不再是空的（见 _load_state）
         self._state_path = state_path
         self._state: dict[str, Any] = self._load_state()
@@ -78,26 +86,34 @@ class DailyScheduler:
 
     def stop(self) -> None:
         self._stop.set()
-        self._wake.set()
+        with self._run_changed:
+            self._wake.set()
+            self._run_changed.notify_all()
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=5)
 
     def reload(self, config: dict[str, Any]) -> None:
-        old_signature = self._schedule_signature
-        self.config = config
-        new_signature = self._make_schedule_signature(self._schedule_config())
         with self._lock:
+            old_signature = self._schedule_signature
+            self.config = config
+            new_signature = self._make_schedule_signature(self._schedule_config())
             self._schedule_signature = new_signature
             if new_signature != old_signature:
                 self._next_run = None
+                self._waiting_jitter = False
                 self._log_next_run_on_recompute = new_signature[1] != old_signature[1]
-        self._wake.set()
+                self._wake.set()
+                self._run_changed.notify_all()
 
-    def run_now(self, resume: bool = False) -> bool:
+    def run_now(self, resume: bool = False, run_fn: RunFn | None = None) -> bool:
         with self._lock:
             if self._running:
                 return False
+            if resume and self._legacy_progress_pending():
+                return False
             self._running = True
+            self._scoped_running = run_fn is not None
+            self.run_source = "resume" if resume else "manual"
             # resume=True：服务启动补跑，跳过今天已落盘的账号；
             # resume=False：手动「立即执行」按整轮跑，不跳过任何账号。
             today = datetime.now().date().isoformat()
@@ -105,8 +121,38 @@ class DailyScheduler:
             self._resume = bool(resume)
             self._resume_skip = {str(name) for name in done or [] if name} if resume else set()
             self._stop_run.clear()
-        threading.Thread(target=self._run_once, name="miyouqian-manual-run", daemon=True).start()
+        target = self._run_once if run_fn is None else lambda: self._run_scoped(run_fn)
+        try:
+            threading.Thread(target=target, name="miyouqian-manual-run", daemon=True).start()
+        except Exception:
+            with self._lock:
+                self._running = False
+                self._scoped_running = False
+                self._run_changed.notify_all()
+                self._resume = False
+                self._resume_skip = set()
+                self._stop_run.clear()
+            raise
         return True
+
+    def _run_scoped(self, run_fn: RunFn) -> None:
+        """单账号执行共用运行占用，终态只写历史，避免结束整日调度。"""
+        try:
+            run_fn(self._stop_run)
+            with self._lock:
+                self._last_error = ""
+        except Exception as exc:
+            with self._lock:
+                self._last_error = str(exc)
+            self.log(f"单账号执行失败: {exc}")
+        finally:
+            with self._lock:
+                self._running = False
+                self._scoped_running = False
+                self._run_changed.notify_all()
+                self._resume = False
+                self._resume_skip = set()
+                self._stop_run.clear()
 
     def resume_skip_accounts(self) -> set[str]:
         """本次补跑跳过已完成及达到当天重试上限的账号。"""
@@ -119,7 +165,7 @@ class DailyScheduler:
             return self._exhausted_accounts() if self._resume else set()
 
     def mark_account_done(self, name: str) -> None:
-        """记下一个账号已完成。name 是 runner 给的进度键（`序号|账号名`），这里只存不解析。
+        """记下一个账号已完成。name 是 runner 给的稳定账号进度键。
 
         只累加今天的进度，写盘失败不影响签到；键对不上最多导致重跑，不会误跳过。
         """
@@ -156,19 +202,31 @@ class DailyScheduler:
         with self._lock:
             if not self._running:
                 return False
-        self._stop_run.set()
+            self._stop_run.set()
         return True
 
     def status(self) -> dict[str, Any]:
         with self._lock:
+            schedule = self._schedule_config()
+            window_end = self._next_run
+            if window_end and not self._waiting_jitter:
+                window_end += timedelta(minutes=int(schedule.get("jitter_minutes", 45) or 0))
             return {
-                "enabled": bool(self._schedule_config().get("enable", True)),
+                "enabled": bool(schedule.get("enable", True)),
+                "thread_alive": bool(self._thread and self._thread.is_alive()),
+                "heartbeat": self._heartbeat.isoformat(timespec="seconds") if self._heartbeat else "",
+                "state_write_error": self._state_write_error,
+                "timezone": datetime.now().astimezone().strftime("UTC%z"),
+                "window_end": window_end.isoformat(timespec="seconds") if window_end else "",
+                "waiting_jitter": self._waiting_jitter,
                 "running": self._running,
                 "stopping": self._stop_run.is_set() and self._running,
                 "next_run": self._next_run.isoformat(timespec="seconds") if self._next_run else "",
                 "last_run": self._last_run.isoformat(timespec="seconds") if self._last_run else "",
                 "last_error": self._last_error,
-                "schedule": self._schedule_config(),
+                "migration_notice": ("旧版执行进度缺少稳定账号身份，今天的自动补跑已暂停；核对后可手动执行。"
+                                     if self._legacy_progress_pending() else ""),
+                "schedule": dict(schedule),
             }
 
     def _notify_error(self, message: str) -> None:
@@ -183,7 +241,8 @@ class DailyScheduler:
             return
         self._last_error_notice = (message, now)
         try:
-            send_push(self.config, "❌ 米游签调度异常", message, success=False)
+            history = self._state_path.with_name(notification_history.FILENAME) if self._state_path else None
+            send_push(self.config, "❌ 米游签调度异常", message, success=False, history=history, kind="scheduler")
         except Exception:
             # 推送失败不能把调度线程弄死
             pass
@@ -220,35 +279,46 @@ class DailyScheduler:
 
     def _loop_once(self) -> None:
         notice = ""
-        schedule = self._schedule_config()
-        if not schedule.get("enable", True):
-            with self._lock:
-                self._next_run = None
-            self._wake.wait(timeout=30)
-            self._wake.clear()
-            return
+        log_change = False
         with self._lock:
-            if self._next_run is None or self._next_run <= datetime.now() - timedelta(minutes=5):
+            self._heartbeat = datetime.now().astimezone()
+            self._wake.clear()
+            if self._stop.is_set():
+                return
+            schedule = self._schedule_config()
+            if not schedule.get("enable", True):
+                self._next_run = None
+            elif self._next_run is None or self._next_run <= datetime.now() - timedelta(minutes=5):
                 log_change = self._log_next_run_on_recompute
                 self._log_next_run_on_recompute = False
-                self._next_run = self._compute_next_base_run(schedule, log_change=log_change)
+                self._next_run = self._compute_next_base_run(schedule)
             next_run = self._next_run
+        if next_run is None:
+            self._wake.wait(timeout=30)
+            return
+        if log_change:
+            self.log(f"下次自动执行时间: {next_run:%Y-%m-%d %H:%M:%S}")
         wait_seconds = max((next_run - datetime.now()).total_seconds(), 0)
         if self._wake.wait(timeout=min(wait_seconds, 60)):
-            self._wake.clear()
             return
         if datetime.now() < next_run:
             return
         with self._lock:
-            if self._running:
+            if self._wake.is_set():
+                return
+            if self._running and not self._scoped_running:
                 notice = self._defer_to_tomorrow(schedule, "上一次任务还在跑")
             else:
                 due_run = self._next_run
         if notice:
             self.log(notice)
             return
-        if not self._wait_jitter(schedule, due_run):
-            return
+        try:
+            if not self._wait_jitter(schedule, due_run):
+                return
+        finally:
+            with self._lock:
+                self._waiting_jitter = False
         # 随机延后窗口最长可达 jitter_minutes（默认 45 分钟）：期间用户完全可能
         # 关掉自动执行或改了时间，所以这里必须重新确认一次再跑。
         if not self._schedule_config().get("enable", True):
@@ -256,19 +326,28 @@ class DailyScheduler:
                 self._next_run = None
             self.log("自动执行已在随机延后期间被关闭，本次不再执行")
             return
-        with self._lock:
+        with self._run_changed:
+            while self._scoped_running and not self._wake.is_set() and not self._stop.is_set():
+                self._heartbeat = datetime.now().astimezone()
+                self._run_changed.wait(timeout=60)
+            if self._wake.is_set() or self._stop.is_set():
+                return
             if self._running:
                 notice = self._defer_to_tomorrow(schedule, "上一次任务还在跑")
             elif self._last_run and due_run and self._last_run >= due_run:
                 notice = self._defer_to_tomorrow(schedule, "本次已经在手动执行里跑过了")
             else:
                 self._running = True
+                self.run_source = "scheduled"
+                self._next_run = None
         if notice:
             self.log(notice)
             return
         self._run_once()
         with self._lock:
-            self._next_run = self._compute_next_base_run(self._schedule_config(), tomorrow=True, log_change=False)
+            if not self._wake.is_set():
+                earliest = due_run + timedelta(days=1)
+                self._next_run = self._compute_next_base_run(self._schedule_config(), earliest=earliest)
 
     def _defer_to_tomorrow(self, schedule: dict[str, Any], reason: str) -> str:
         """把当天的自动执行顺延到明天，返回要写进日志的一句话。
@@ -277,7 +356,7 @@ class DailyScheduler:
         「持自己的锁 → 调 scheduler.reload() 拿调度锁」，调度器这边如果反着来
         （持调度锁 → 调 self.log 拿 WebApp 锁）就会 ABBA 死锁。
         """
-        self._next_run = self._compute_next_base_run(schedule, tomorrow=True, log_change=False)
+        self._next_run = self._compute_next_base_run(schedule, tomorrow=True)
         target = self._next_run.strftime("%Y-%m-%d %H:%M:%S") if self._next_run else "未知"
         return f"今天的自动执行已跳过（{reason}），下次: {target}"
 
@@ -309,13 +388,15 @@ class DailyScheduler:
                 self._last_error = str(exc)
             self.log(f"签到任务失败: {exc}")
         finally:
-            with self._lock:
-                self._running = False
-                # 补跑标记只属于本次执行：留着会让隔天的正常调度误跳过账号
-                self._resume = False
-                self._resume_skip = set()
-            self._stop_run.clear()
-            self._state_finished(ok)
+            try:
+                self._state_finished(ok)
+            finally:
+                with self._lock:
+                    self._running = False
+                    # 终态落盘完成后才允许新一轮启动。
+                    self._resume = False
+                    self._resume_skip = set()
+                    self._stop_run.clear()
 
     # ------------------------------------------------------------------
     # 每日执行状态（落盘，重启不丢）
@@ -343,11 +424,11 @@ class DailyScheduler:
         state.update(changes)
         self._state = state
         try:
-            self._state_path.parent.mkdir(parents=True, exist_ok=True)
-            self._state_path.write_text(
-                json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-            )
+            with file_lock(self._state_path):
+                atomic_write(self._state_path, (json.dumps(state, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+            self._state_write_error = False
         except OSError as exc:
+            self._state_write_error = True
             try:
                 self.log(f"写入执行状态失败（不影响签到）: {exc}")
             except Exception:
@@ -367,6 +448,8 @@ class DailyScheduler:
         same_day = self._state.get("date") == today
         done = list(self._resume_skip) if same_day else []
         attempts = dict(self._state.get("accounts_attempts") or {}) if same_day else {}
+        if not self._resume and any(account.get("account_id") for account in self.config.get("accounts") or []):
+            attempts = {key: value for key, value in attempts.items() if str(key).startswith("id:")}
         self._save_state(
             date=today,
             started_at=now.isoformat(timespec="seconds"),
@@ -385,6 +468,8 @@ class DailyScheduler:
 
     def _should_catch_up(self) -> bool:
         """启动时判断要不要补跑今天这次。"""
+        if self._legacy_progress_pending():
+            return False
         schedule = self._schedule_config()
         if not schedule.get("enable", True) or not schedule.get("catch_up", False):
             return False
@@ -409,7 +494,7 @@ class DailyScheduler:
         attempts = self._state.get("accounts_attempts") or {}
         done = set(self._state.get("accounts_done") or [])
         remaining = [
-            account_key(index, (account or {}).get("name"))
+            account_key(index, account)
             for index, account in enumerate(self.config.get("accounts") or [], start=1)
         ]
         remaining = [key for key in remaining if key not in done]
@@ -424,7 +509,7 @@ class DailyScheduler:
         attempts = self._state.get("accounts_attempts") or {}
         done = set(self._state.get("accounts_done") or [])
         keys = {
-            account_key(index, (account or {}).get("name"))
+            account_key(index, account)
             for index, account in enumerate(self.config.get("accounts") or [], start=1)
         }
         return {
@@ -440,6 +525,14 @@ class DailyScheduler:
         except (TypeError, ValueError):
             return MAX_ACCOUNT_ATTEMPTS
 
+    def _legacy_progress_pending(self) -> bool:
+        if self._state.get("date") != datetime.now().date().isoformat():
+            return False
+        if not any(account.get("account_id") for account in self.config.get("accounts") or []):
+            return False
+        keys = list(self._state.get("accounts_done") or []) + list(self._state.get("accounts_attempts") or {})
+        return any(not str(key).startswith("id:") for key in keys)
+
     def _schedule_config(self) -> dict[str, Any]:
         schedule = self.config.get("schedule", {})
         return schedule if isinstance(schedule, dict) else {}
@@ -448,17 +541,17 @@ class DailyScheduler:
         self,
         schedule: dict[str, Any],
         tomorrow: bool = False,
-        log_change: bool = False,
+        *,
+        earliest: datetime | None = None,
     ) -> datetime:
         hour, minute = parse_time(str(schedule.get("time", "09:00")))
-        base_day = datetime.now().date()
+        now = datetime.now()
+        base_day = max(now.date(), earliest.date()) if earliest else now.date()
         if tomorrow:
             base_day = base_day + timedelta(days=1)
         target = datetime.combine(base_day, datetime.min.time()).replace(hour=hour, minute=minute)
-        if target <= datetime.now():
-            return self._compute_next_base_run(schedule, tomorrow=True, log_change=log_change)
-        if log_change:
-            self.log(f"下次自动执行时间: {target.strftime('%Y-%m-%d %H:%M:%S')}")
+        if target <= now:
+            target += timedelta(days=1)
         return target
 
     def _wait_jitter(self, schedule: dict[str, Any], due_run: datetime | None) -> bool:
@@ -472,15 +565,17 @@ class DailyScheduler:
             delay_min_str = f"{delay_seconds // 60}分{delay_seconds % 60}秒" if delay_seconds >= 60 else f"{delay_seconds}秒"
             self.log(f"已到自动执行时间 {due_run.strftime('%Y-%m-%d %H:%M:%S')}，随机延后 {delay_min_str} 后执行")
         with self._lock:
+            if self._wake.is_set():
+                return False
+            self._waiting_jitter = True
             self._next_run = datetime.now() + timedelta(seconds=delay_seconds)
-        if self._stop.wait(timeout=delay_seconds):
-            return False
-        return True
+        return not self._wake.wait(timeout=delay_seconds)
 
     def _make_schedule_signature(self, schedule: dict[str, Any]) -> tuple[Any, ...]:
         return (
             bool(schedule.get("enable", True)),
             str(schedule.get("time", "09:00")),
+            schedule.get("jitter_minutes", 45),
         )
 
 

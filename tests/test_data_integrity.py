@@ -4,11 +4,12 @@ import copy
 import json
 import threading
 from datetime import datetime, timedelta
+from itertools import product
 from unittest import mock
 
 import yaml
 
-from miyouqian.core.config import account_key, load_config, merge_credentials, save_config
+from miyouqian.core.config import account_key, edit_config, load_config, merge_credentials, persist_task_credentials, save_config
 from miyouqian.service import runner, web
 from miyouqian.service.scheduler import DailyScheduler
 from tests.support import IsolatedConfigTest, base_config
@@ -19,6 +20,45 @@ def account(uid, name="相同名称", cookie=None):
 
 
 class CredentialIdentityTest(IsolatedConfigTest):
+    def test_local_id_migrates_and_keeps_cloud_tokens_after_rename(self):
+        self.write_config_yaml("accounts:\n  - name: cloud\n")
+        self.credentials_path.parent.mkdir(parents=True, exist_ok=True)
+        self.credentials_path.write_text(yaml.safe_dump({"accounts": [{
+            "name": "cloud", "cloud_games": {"tokens": {"genshin": "fake-cloud"}}
+        }]}), encoding="utf-8")
+        first = load_config(self.config_path)
+        identity = first["accounts"][0]["account_id"]
+        saved_credentials = yaml.safe_load(self.credentials_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved_credentials["accounts"][0]["account_id"], identity)
+        with edit_config(self.config_path) as config:
+            config["accounts"][0]["name"] = "renamed"
+        loaded = load_config(self.config_path)
+        self.assertEqual(loaded["accounts"][0]["account_id"], identity)
+        self.assertEqual(loaded["accounts"][0]["cloud_games"]["tokens"]["genshin"], "fake-cloud")
+
+    def test_recreated_uid_rejects_old_task_login_and_plan(self):
+        config = base_config()
+        config["accounts"] = [account("101", "A")]
+        config["shop_exchange"]["plans"] = [{"goods_id": "gift", "account_uid": "101"}]
+        self.write_config(config)
+        app = web.WebApp(self.config_path)
+        app.log = mock.Mock()
+        initial = load_config(self.config_path)
+        snapshot, _, target = app._login_account_snapshot(0, None, False)
+        with edit_config(self.config_path) as latest:
+            latest["accounts"] = [account("101", "A")]
+        replacement = load_config(self.config_path)
+        self.assertNotEqual(initial["accounts"][0]["account_id"], replacement["accounts"][0]["account_id"])
+        completed = copy.deepcopy(initial)
+        completed["accounts"][0]["cookie"] = "stale-refresh"
+        persist_task_credentials(self.config_path, initial, completed)
+        self.assertEqual(load_config(self.config_path)["accounts"][0]["cookie"], "cookie-101")
+        with self.assertRaisesRegex(ValueError, "目标账号已删除"):
+            app._save_login_account(0, snapshot, account("101", cookie="stale-login"), False, target=target)
+        self.assertFalse(replacement["shop_exchange"]["plans"][0]["enable"])
+        with self.assertRaises(ValueError):
+            app._exchange_account(replacement, replacement["shop_exchange"]["plans"][0])
+
     def test_same_name_accounts_survive_reorder_and_delete(self):
         config = base_config()
         config["accounts"] = [account("101"), account("202")]
@@ -91,13 +131,14 @@ class CredentialIdentityTest(IsolatedConfigTest):
 
 class TaskPersistenceTest(IsolatedConfigTest):
     def test_finishing_task_merges_cookie_without_overwriting_new_config(self):
-        for action in ("settings", "relogin", "delete", "reorder"):
-            with self.subTest(action=action):
+        for mode, action in product(("web", "cli", "external"), ("settings", "relogin", "delete", "reorder")):
+            with self.subTest(mode=mode, action=action):
                 config = base_config()
                 config["accounts"] = [account("101", "A"), account("202", "B")]
                 self.write_config(config)
                 app = web.WebApp(self.config_path)
                 app.log = mock.Mock()
+                initial = load_config(self.config_path)
                 entered, release = threading.Event(), threading.Event()
                 errors = []
 
@@ -118,7 +159,10 @@ class TaskPersistenceTest(IsolatedConfigTest):
 
                 def run():
                     try:
-                        app.run_all()
+                        if mode == "cli":
+                            runner.run_tasks(initial, str(self.config_path))
+                        else:
+                            app.run_all()
                     except Exception as exc:
                         errors.append(exc)
 
@@ -128,7 +172,7 @@ class TaskPersistenceTest(IsolatedConfigTest):
                     thread.start()
                     try:
                         self.assertTrue(entered.wait(5))
-                        payload = app.get_config()
+                        payload = load_config(self.config_path) if mode == "external" else app.get_config()
                         payload["schedule"]["time"] = "12:34"
                         if action == "relogin":
                             payload["accounts"][0]["cookie"] = "new-login"
@@ -136,7 +180,11 @@ class TaskPersistenceTest(IsolatedConfigTest):
                             payload["accounts"].pop(0)
                         elif action == "reorder":
                             payload["accounts"].reverse()
-                        app.set_config(payload)
+                            payload["accounts"][1]["name"] = "renamed"
+                        if mode == "external":
+                            save_config(self.config_path, payload)
+                        else:
+                            app.set_config(payload)
                     finally:
                         release.set()
                         thread.join(5)
@@ -144,6 +192,9 @@ class TaskPersistenceTest(IsolatedConfigTest):
                 self.assertFalse(errors)
                 saved = load_config(self.config_path)
                 self.assertEqual(saved["schedule"]["time"], "12:34")
+                if mode != "cli":
+                    self.assertEqual(app.config, saved)
+                    self.assertEqual(app.scheduler.status()["schedule"]["time"], "12:34")
                 by_uid = {a["stuid"]: a for a in saved["accounts"]}
                 if action == "delete":
                     self.assertNotIn("101", by_uid)
@@ -161,6 +212,9 @@ class TaskPersistenceTest(IsolatedConfigTest):
                             with self.subTest(action=action, token=token):
                                 self.assertIn(token, saved_cookie)
                 self.assertEqual(by_uid["202"]["cookie"], "cookie-202")
+                if action == "reorder":
+                    self.assertEqual([a["stuid"] for a in saved["accounts"]], ["202", "101"])
+                    self.assertEqual(by_uid["101"]["name"], "renamed")
 
 
 class DailyBudgetTest(IsolatedConfigTest):
@@ -188,12 +242,13 @@ class LoginConcurrencyTest(IsolatedConfigTest):
         app.log = mock.Mock()
         return app
 
-    def test_draft_qr_and_captcha_results_echo_stable_client_identity(self):
-        for kind in ("qr", "captcha"):
-            with self.subTest(kind=kind):
+    def test_account_data_only_exposed_for_drafts(self):
+        for kind, draft in product(("qr", "captcha"), (True, False)):
+            with self.subTest(kind=kind, draft=draft):
                 app = self.make_app()
-                draft = {"name": "draft", "_draft_id": "stable-draft-id"}
-                result_data = account("303", cookie="draft-cookie")
+                payload = {"name": "draft", "_draft_id": "stable-draft-id", "account_id": "stable-account-id"} if draft else None
+                account_index = 2 if draft else 0
+                result_data = account("303" if draft else "101", cookie="new-login-cookie")
                 with mock.patch.object(web, "ApiClient"), \
                      mock.patch.object(app, "_complete_login_data", return_value=result_data):
                     if kind == "qr":
@@ -202,16 +257,32 @@ class LoginConcurrencyTest(IsolatedConfigTest):
                              mock.patch.object(web, "make_qr_data_uri", return_value="fake-qr"), \
                              mock.patch.object(app, "_wait_with_refresh", return_value={}):
                             login.return_value.fetch.return_value = ("fake-url", "fake-ticket")
-                            app.start_login(2, 5, draft, True)
-                            self.assertEqual(app.login_state.get("draft_id"), "stable-draft-id")
+                            app.start_login(account_index, 5, payload, draft)
                             thread.call_args.kwargs["target"](*thread.call_args.kwargs["args"])
                             result = app.login_state
                     else:
-                        with mock.patch.object(web, "CaptchaLogin"):
-                            result = app.complete_login_captcha(2, "13800000000", "123456", "fake-action", draft, True)
-                self.assertEqual(result.get("draft_id"), "stable-draft-id")
-                self.assertEqual(result["account_data"]["stuid"], "303")
-                self.assertEqual([a["stuid"] for a in load_config(self.config_path)["accounts"]], ["101", "202"])
+                        with mock.patch.object(web, "CaptchaLogin") as login, \
+                             mock.patch.object(app, "_login_device", return_value=app.config["device"]):
+                            login.return_value.create_captcha.return_value = {"action_type": "fake-action"}
+                            attempt = app.send_login_captcha(account_index, "13800000000", payload, draft)
+                            result = app.complete_login_captcha(account_index, "13800000000", "123456", "fake-action", payload, draft,
+                                                                attempt_id=attempt["attempt_id"])
+                if kind == "qr":
+                    self.assertEqual(result["status"], "success")
+                self.assertNotIn(result_data["cookie"], json.dumps(result))
+                self.assertNotIn(result_data["stoken"], json.dumps(result))
+                saved = load_config(self.config_path)["accounts"]
+                self.assertEqual([item["stuid"] for item in saved], ["101", "202"])
+                if draft:
+                    self.assertEqual(result["draft_id"], "stable-draft-id")
+                    self.assertEqual(result["account_data"]["stuid"], "303")
+                    self.assertEqual(result["account_data"]["account_id"], "stable-account-id")
+                    self.assertTrue(result["login_ticket"])
+                    self.assertEqual(saved[0]["cookie"], "cookie-101")
+                else:
+                    self.assertNotIn("account_data", result)
+                    self.assertNotIn("login_ticket", result)
+                    self.assertEqual(saved[0]["cookie"], result_data["cookie"])
 
     def test_old_qr_fetch_cannot_replace_restarted_login(self):
         app = self.make_app()

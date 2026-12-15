@@ -7,7 +7,7 @@ services:
     restart: unless-stopped
     init: true
     ports:
-      - "5890:5890"
+      - "127.0.0.1:5890:5890"
     volumes:
       # Docker 专用状态卷：配置、登录凭证和日志均保存在容器隔离环境中
       - miyouqian_state:/app/state

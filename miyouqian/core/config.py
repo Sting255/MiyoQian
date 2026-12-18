@@ -157,6 +157,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "port": 5890,
         "password": "",
         "secure_cookie": False,
+        # 监听非回环地址时默认强制密码；显式设为 false 才允许免密（例如只在局域网里用）
+        "auth": True,
     },
 }
 
@@ -374,6 +376,7 @@ def normalize_config(config: dict[str, Any]) -> None:
     web.setdefault("host", "127.0.0.1")
     web.setdefault("port", 5890)
     web.setdefault("password", "")
+    web["auth"] = parse_bool(web.get("auth", True))
     features = config.setdefault("features", {})
     features.setdefault("game_checkin", True)
     features.setdefault("cloud_game_checkin", False)

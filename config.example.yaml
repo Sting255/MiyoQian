@@ -122,7 +122,8 @@ account_gap:
 web:
   host: "127.0.0.1"   # 仅本机访问；想局域网/外网访问改成 "0.0.0.0"
   port: 5890          # 端口
-  password: ""        # 外部监听时，在服务器运行 python main.py web-password 设置
+  auth: true          # 监听非回环地址时是否强制密码；仅可信局域网可设为 false
+  password: ""        # auth 为 true 时，在服务器运行 python main.py web-password 设置
   secure_cookie: false # 仅通过 HTTPS 访问时设为 true
 
 # === 游戏签到 ===

@@ -53,6 +53,31 @@ class WebAuthBindingTest(IsolatedConfigTest):
         app = self._serve("192.168.1.10", "192.168.1.10")
         self.assertTrue(app.need_auth)
 
+    def test_auth_can_be_disabled_explicitly(self) -> None:
+        """可信局域网里可以显式关掉认证（web.auth: false）。"""
+        config = base_config()
+        config["web"].update({"host": "0.0.0.0", "auth": False})
+        self.write_config(config)
+        with mock.patch.object(
+            web_mod, "create_server", lambda host, port: (_FakeServer(), port)
+        ):
+            web_mod.serve(self.config_path, "0.0.0.0", 5890)
+        app = web_mod.Handler.app
+        self.assertFalse(app.need_auth)
+        self.assertFalse(app.auth_status()["need_auth"])
+
+    def test_auth_defaults_to_on_for_old_configs(self) -> None:
+        """老配置里没有 web.auth 键时必须仍然要求密码。"""
+        config = base_config()
+        config["web"].pop("auth", None)
+        config["web"]["host"] = "0.0.0.0"
+        self.write_config(config)
+        with mock.patch.object(
+            web_mod, "create_server", lambda host, port: (_FakeServer(), port)
+        ):
+            web_mod.serve(self.config_path, "0.0.0.0", 5890)
+        self.assertTrue(web_mod.Handler.app.need_auth)
+
 
 if __name__ == "__main__":
     unittest.main()

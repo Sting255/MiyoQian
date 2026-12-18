@@ -249,8 +249,10 @@ class WebApp:
 
     @property
     def need_auth(self) -> bool:
-        """实际监听地址或配置声明了外网，就必须认证（宁严勿松）。"""
+        """监听外网时默认必须认证；`web.auth: false` 可显式关掉（仅限可信局域网）。"""
         web = self.config.get("web") or {}
+        if not parse_bool(web.get("auth", True)):
+            return False
         config_host = str(web.get("host", "127.0.0.1"))
         return is_external_host(self.bound_host) or is_external_host(config_host)
 

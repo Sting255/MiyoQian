@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import pathlib
 import time
 import urllib.parse
@@ -172,7 +173,12 @@ def default_models_dir() -> pathlib.Path:
 
     用文件位置推导而不是 CWD：否则换个工作目录（计划任务、容器、IDE）启动就会
     以为模型丢了，重新下载 85MB。验证码现场图的目录也用它的父目录做基准。
+
+    容器里根文件系统是只读的，镜像通过 MYQ_MODELS_DIR 把模型指到可写卷上。
     """
+    override = os.environ.get("MYQ_MODELS_DIR", "").strip()
+    if override:
+        return pathlib.Path(override)
     return repo_root() / "data" / "models"
 
 

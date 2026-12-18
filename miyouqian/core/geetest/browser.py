@@ -38,7 +38,42 @@ CHROME_CANDIDATES = (
     r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
     r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
     r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
+    "/usr/bin/google-chrome",
 )
+# Linux 上判断沙箱是否可用的 setuid 帮助程序位置
+SANDBOX_CANDIDATES = (
+    "/usr/lib/chromium/chrome-sandbox",
+    "/opt/google/chrome/chrome-sandbox",
+)
+
+
+def _chrome_sandbox_usable() -> bool:
+    """当前环境能否用 Chrome 自带沙箱。
+
+    容器里没有 setuid 沙箱、也没有 unprivileged user namespace 时，Chrome 会直接
+    报 "No usable sandbox" 并退出。镜像里已经用 cap_drop ALL + no-new-privileges
+    把容器能力收到最小，所以这种情况下用 --no-sandbox 是可以接受的折中；
+    宿主机（Windows/正常 Linux）仍然保留沙箱。
+    环境变量 MYQ_CHROME_NO_SANDBOX=1 可显式打开（1/0 都强制按配置走）。
+    """
+    override = os.environ.get("MYQ_CHROME_NO_SANDBOX", "").strip().lower()
+    if override in {"1", "true", "yes", "on"}:
+        return False
+    if override in {"0", "false", "no", "off"}:
+        return True
+    if os.name == "nt":
+        return True
+    # Linux：容器里通常没有 setuid 版 chrome-sandbox
+    for candidate in SANDBOX_CANDIDATES:
+        try:
+            mode = os.stat(candidate).st_mode
+        except OSError:
+            continue
+        if mode & 0o4000:
+            return True
+    return False
 
 
 def cleanup_stale_profiles() -> int:
@@ -361,6 +396,10 @@ class Browser:
         ]
         if self.headless:
             command.append("--headless=new")
+        if not _chrome_sandbox_usable():
+            # 容器里没有可用沙箱时 Chrome 会直接退出；容器本身已 drop 掉全部能力。
+            command.append("--no-sandbox")
+            command.append("--disable-dev-shm-usage")
         if self.proxy is not None:
             # harness 页和 CDP 调试端口都在 127.0.0.1 上，必须显式让回环地址绕过代理。
             # 注意不能用 `<-loopback>`：那个语法是「取消隐式回环绕过」，会把 127.0.0.1

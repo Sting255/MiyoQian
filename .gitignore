@@ -23,3 +23,5 @@ logs/
 *.myq-pending
 .myq-tmp-*
 .myq-backups/
+# 本机运行状态标记（暂停看门狗自动拉起）
+STOP

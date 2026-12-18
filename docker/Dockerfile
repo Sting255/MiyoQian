@@ -29,6 +29,12 @@ RUN --mount=type=bind,from=wheels,target=/wheels \
         UV_HTTP_TIMEOUT=90 uv sync --no-cache --frozen --no-dev --no-install-project; \
     fi
 
+# 本地验证码识别需要无头浏览器：容器内没有 setuid 沙箱，入口脚本用 --no-sandbox
+# 启动（容器已 cap_drop ALL）。中文字体用于极验页面与现场截图。
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends chromium ca-certificates fonts-noto-cjk \
+    && rm -rf /var/lib/apt/lists/*
+
 # 复制项目源码
 COPY miyouqian/ ./miyouqian/
 COPY main.py .
@@ -37,13 +43,19 @@ COPY docker/entrypoint.sh /entrypoint.sh
 
 RUN groupadd --system myq \
     && useradd --system --gid myq --home-dir /app --shell /usr/sbin/nologin myq \
-    && mkdir -p /app/state/data /app/state/logs \
-    && chmod +x /entrypoint.sh \
+    && mkdir -p /app/state/data /app/state/logs /app/state/models \
+    && chmod 755 /entrypoint.sh \
+    && chmod -R a+rX /app /opt/venv \
     && chown -R myq:myq /app /app/state /entrypoint.sh /opt/venv
 
 EXPOSE 5890
 
 VOLUME ["/app/state"]
+
+# 只读根文件系统下 Chrome 与运行时都需要可写目录
+ENV HOME=/tmp \
+    MYQ_MODELS_DIR=/app/state/models \
+    TMPDIR=/tmp
 
 USER myq
 

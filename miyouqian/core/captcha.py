@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import gc
 import json
+import os
 import pathlib
 import re
 import threading
@@ -184,18 +185,32 @@ def _debug_dir(config: dict[str, Any]) -> pathlib.Path:
 
     相对路径按**仓库根**解析，而不是当前工作目录：服务被从别的目录启动时
     （计划任务、容器、IDE），现场图不该跑到别处，更不该因为那个目录只读而白失败一次。
+    容器里根文件系统只读，所以还要回退到模型目录旁边（MYQ_MODELS_DIR 指向可写卷）。
     """
     from .geetest import nine
 
-    repo_data = nine.default_models_dir().parent
+    candidates: list[pathlib.Path] = []
     storage = config.get("storage", {}) if isinstance(config, dict) else {}
     raw = str(storage.get("data_dir") or "").strip()
-    if not raw:
-        return repo_data / "captcha_debug"
-    base = pathlib.Path(raw)
-    if base.is_absolute():
-        return base / "captcha_debug"
-    return repo_data.parent / base / "captcha_debug"
+    if raw:
+        base = pathlib.Path(raw)
+        candidates.append((base if base.is_absolute() else nine.repo_root() / base) / "captcha_debug")
+    candidates.append(nine.default_models_dir().parent / "captcha_debug")
+    for candidate in candidates:
+        if _writable_target(candidate):
+            return candidate
+    return candidates[0]
+
+
+def _writable_target(folder: pathlib.Path) -> bool:
+    """最近一个已存在的父目录可写，就认为能建出这个目录。"""
+    probe = folder
+    while not probe.exists() and probe.parent != probe:
+        probe = probe.parent
+    try:
+        return os.access(probe, os.W_OK)
+    except OSError:
+        return False
 
 
 def _write_debug_summary(folder: pathlib.Path, summary: dict[str, Any]) -> None:

@@ -42,6 +42,18 @@ docker compose exec miyouqian python main.py --config /app/state/config.yaml web
 
 在宿主机打开 **http://127.0.0.1:5890**。容器内服务监听 `0.0.0.0`，Compose 将 5890 端口发布到宿主机回环地址。旧版从局域网直连的部署在重建前需核对端口映射。需要远程访问时可在宿主机配置 HTTPS 反向代理，启用 `web.secure_cookie`。
 
+部署在 NAS 上、希望局域网内其他设备直接访问时，把 `ports` 改成 `"5890:5890"`，并在 `config.yaml` 里设置 `web.host: 0.0.0.0` 和一个访问密码（容器内绑定 `0.0.0.0` 时会强制要求密码）。
+
+#### 本地验证码识别（容器内浏览器）
+
+镜像内置 Debian 的 `chromium` 与中文字体，验证码识别不需要宿主机装浏览器。容器里没有 setuid 沙箱，`Browser` 检测不到可用沙箱时会自动追加 `--no-sandbox --disable-dev-shm-usage`；容器本身已 `cap_drop: ALL` 且非 root，可以接受这一折中。宿主机（Windows / 正常 Linux）仍然保留沙箱。
+
+可用 `MYQ_CHROME_NO_SANDBOX=1`（或 `0`）显式覆盖这个判断。
+
+模型与现场截图默认写到仓库的 `data/`，容器根文件系统只读，所以镜像把 `MYQ_MODELS_DIR` 指向 `/app/state/models`。首次遇到验证码会下载约 43MB 的专用分类模型（失败时回退 85MB 的通用模型），之后复用卷里的文件。
+
+容器默认用镜像内的 `myq` 系统用户运行。若把 `/app/state` 绑定到宿主机目录，需要让该目录可被容器用户写入，或用 `user: "<uid>:<gid>"` 指定与宿主机目录属主一致的 UID（例如 NAS 上的 `1000:1000`）。
+
 #### 构建网络受限时
 
 Dockerfile 使用 BuildKit，默认基础镜像为 `python:3.11-slim-bookworm`。可通过 `--build-arg PYTHON_IMAGE=...` 指定可用的同版本镜像。在线构建由 pip 安装固定版本的 uv，再按 `uv.lock` 同步运行依赖。
@@ -85,7 +97,7 @@ docker compose up -d --build
 #### 容器注意事项
 
 - 登录控制台后，在账号卡内完成米游社登录并保存账号。
-- 默认镜像提供 Python 运行环境，使用只读根文件系统。需要本地浏览器的功能依赖 Chrome 或 Edge 及可写模型目录，默认镜像缺少浏览器。容器健康检查反映 HTTP 服务可达性，业务结果和调度状态在「本机诊断」查看。
+- 镜像内置 Chromium 与中文字体，本地验证码识别可在容器内直接使用；模型与现场截图写入 `/app/state/models`，不占用只读根文件系统。容器健康检查反映 HTTP 服务可达性，业务结果和调度状态在「本机诊断」查看。
 - 容器内时区默认为 `Asia/Shanghai`，如需修改可在 `docker-compose.yml` 中调整 `TZ` 环境变量
 - 如需修改容器内监听端口，同时修改 `docker-compose.yml` 的 `ports` 和 Docker 启动命令中的 `--port`
 

@@ -30,7 +30,14 @@ class ClassifierUnavailable(RuntimeError):
 
 
 def default_model_path() -> pathlib.Path:
-    return pathlib.Path(__file__).resolve().parents[3] / "data" / "models" / MODEL_FILENAME
+    """与 nine.default_models_dir() 保持一致，跟随 MYQ_MODELS_DIR。
+
+    容器里根文件系统只读，镜像把模型目录指到可写卷；这里若还写死仓库路径，
+    专用分类模型就会因为「无法写 /app/data」而永远下载失败，每次都退到 CLIP。
+    """
+    from .nine import default_models_dir
+
+    return default_models_dir() / MODEL_FILENAME
 
 
 def ensure_model(

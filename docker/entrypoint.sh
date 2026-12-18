@@ -27,6 +27,12 @@ fi
 chmod 700 "$CONFIG_DIR" "$CONFIG_DIR/data" "$CONFIG_DIR/logs"
 chmod 600 "$CONFIG_PATH"
 
+# 验证码模型放在可写卷里（根文件系统只读，模型默认路径写不进去）
+if [ -n "${MYQ_MODELS_DIR:-}" ]; then
+  mkdir -p "$MYQ_MODELS_DIR"
+  chmod 700 "$MYQ_MODELS_DIR"
+fi
+
 if [ "$1" = "serve" ]; then
   set -- python main.py --config "$CONFIG_PATH" "$@"
 fi

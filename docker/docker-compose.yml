@@ -3,19 +3,26 @@ services:
     build:
       context: ..
       dockerfile: docker/Dockerfile
+    image: miyouqian:local
     container_name: miyouqian
     restart: unless-stopped
     init: true
     ports:
-      - "127.0.0.1:5890:5890"
+      # NAS 上要能从局域网访问控制台，所以绑到所有网卡
+      - "5890:5890"
     volumes:
-      # Docker 专用状态卷：配置、登录凭证和日志均保存在容器隔离环境中
+      # 配置、登录凭证、运行历史和日志都放在这个卷里
       - miyouqian_state:/app/state
     environment:
       - TZ=Asia/Shanghai
+      # 容器里没有 setuid 沙箱，Chrome 必须带 --no-sandbox（已 cap_drop ALL）
+      - MYQ_CHROME_NO_SANDBOX=1
     read_only: true
     tmpfs:
       - /tmp
+      # Chrome 需要比默认 64MB 更大的共享内存
+      - /dev/shm:size=512m
+    shm_size: 512m
     cap_drop:
       - ALL
     security_opt:

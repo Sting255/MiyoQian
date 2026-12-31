@@ -50,7 +50,7 @@ docker compose exec miyouqian python main.py --config /app/state/config.yaml web
 
 可用 `MYQ_CHROME_NO_SANDBOX=1`（或 `0`）显式覆盖这个判断。
 
-模型与现场截图默认写到仓库的 `data/`，容器根文件系统只读，所以镜像把 `MYQ_MODELS_DIR` 指向 `/app/state/models`。首次遇到验证码会下载约 43MB 的专用分类模型（失败时回退 85MB 的通用模型），之后复用卷里的文件。
+模型与现场截图默认写到仓库的 `data/`，容器根文件系统只读，所以镜像把 `MYQ_MODELS_DIR` 指向 `/app/state/models`。首次遇到验证码会下载约 186MB 的 SigLIP2 视觉模型到卷里的 `siglip2/` 子目录（不可用时依次回退 43MB 的专用分类模型与 85MB 的通用模型），之后复用卷里的文件。
 
 容器默认用镜像内的 `myq` 系统用户运行。若把 `/app/state` 绑定到宿主机目录，需要让该目录可被容器用户写入，或用 `user: "<uid>:<gid>"` 指定与宿主机目录属主一致的 UID（例如 NAS 上的 `1000:1000`）。
 

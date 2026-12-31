@@ -192,14 +192,14 @@ Stop-ScheduledTask  -TaskName MiyoQianWebUI
 
 ### 本地验证码
 
-默认本地识别流程是「标准图标模板匹配 + 极验专用 ResNet18 照片分类 + 本机 Chrome 点击」，不是第三方付费打码。首次使用需联网下载约 43MB 模型到 `data/models/`，90 类标准模板已随仓库附带；专用模型不可用时回退通用 CLIP 模型。自定义 `model_path` 时保留原 CLIP 加载方式。
+默认本地识别流程是「SigLIP2 零样本匹配 + 本机 Chrome 点击」，不是第三方付费打码。首次使用需联网下载约 186MB 的 SigLIP2 视觉模型到 `data/models/siglip2/`，1971 个 ImageNet 物体标签的文本向量与标签表随仓库附带；主识别不可用或没有过阈值的格子时，依次回退「标准图标模板 + 极验专用 ResNet18 分类」（约 43MB）和通用 CLIP 模型（约 85MB）。自定义 `model_path` 时保留原 CLIP 加载方式。
 
 - 每题只提交一次，失败交给外层重新获取，不反复点击旧图片。
 - 自动识别无法保证每次通过，米游币社区任务比游戏签到更容易触发风控。
 - 排查时看 `logs/miyouqian.log` 和最新的 `data/captcha_debug/session-*/diagnostics.jsonl`；记录耗时、选格、回调和脱敏网络状态，不包含 Cookie、`gt/challenge/validate` 或 URL 查询参数。
 - 这些运行目录都已加入 `.gitignore`，不要手动上传日志、现场图、`data/` 或 `config.yaml`。
 
-模型与标准模板来自 [Yiffyi/resnet-geetest-v3-nine-pic](https://huggingface.co/Yiffyi/resnet-geetest-v3-nine-pic) 及其配套数据集；只使用图像识别资源，不引入接口逆向或服务依赖。
+主识别模型与参数来自 [Dremous/geetest-v3-grid](https://github.com/Dremous/geetest-v3-grid) 的公开评测（SigLIP2 fp16 视觉塔、dot、T=200、绝对阈值 0.0020）；回退链的模型与标准模板来自 [Yiffyi/resnet-geetest-v3-nine-pic](https://huggingface.co/Yiffyi/resnet-geetest-v3-nine-pic) 及其配套数据集。只使用图像识别资源，不引入接口逆向或服务依赖。
 
 ## 命令行
 

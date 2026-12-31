@@ -306,20 +306,23 @@ def _prune_debug_sessions(root: pathlib.Path) -> None:
 
 
 class _FallbackMatcher:
-    """专用九宫格分类模型判不出来时，回退通用 CLIP 视觉模型。
+    """主识别器判不出来时，按需切到后备识别器（延迟加载，不改主识别器的判定）。
 
-    专用模型只有 90 个图标模板：图标不在模板库、或者九格里没有一格被预测成
+    默认本地识别链是 SigLIP2 主识别 → 极验专用分类模型 → 通用 CLIP。
+    主识别器只有 90 个图标模板：图标不在模板库、或者九格里没有一格被预测成
     目标类时，它会直接抛错或返回空选，整道题就废了（2026-12-13 / 12-15 都
-    撞上过）。这里兜底再尝试一次通用模型，只做补充，不改专用模型本身的判定。
+    撞上过）；SigLIP2 也会因为版式识别失败或模型文件缺失返回空。兜底只做补充。
     """
 
     def __init__(self, primary: Any, fallback_factory: Callable[[], Any],
-                 emit: Callable[[str], None] | None = None) -> None:
+                 emit: Callable[[str], None] | None = None,
+                 label: str = "专用分类模型") -> None:
         self.primary = primary
         self._fallback_factory = fallback_factory
         self._fallback: Any = None
         self._lock = threading.Lock()
         self._emit = emit
+        self._label = label
 
     def _fallback_matcher(self) -> Any:
         with self._lock:
@@ -328,19 +331,21 @@ class _FallbackMatcher:
             return self._fallback
 
     def pick_composite(self, picture: Any) -> tuple[list[int], list[float]]:
-        from .geetest import classifier, nine
+        from .geetest import nine
 
         reason = ""
         try:
             selected, scores = self.primary.pick_composite(picture)
-        except classifier.ClassifierUnavailable as exc:
+        except Exception as exc:
             selected, scores = [], []
-            reason = str(exc) or "专用模型无法判定"
+            reason = str(exc) or f"{self._label}无法判定"
         if selected:
             return selected, scores
         if self._emit:
-            self._emit(f"专用分类模型无法判定（{reason or '无命中目标格'}），先用通用视觉模型兜底")
+            self._emit(f"{self._label}无法判定（{reason or '无命中目标格'}），先用后备识别器兜底")
         matcher = self._fallback_matcher()
+        if hasattr(matcher, "pick_composite"):
+            return matcher.pick_composite(picture)
         icon, tiles = nine.split_composite(picture)
         return matcher.pick(icon, tiles)
 
@@ -350,35 +355,64 @@ def _local_matcher(channel: dict[str, Any], emit: Callable[[str], None] | None) 
     # 加锁：避免重叠任务重复加载模型。
     with _MATCHER_LOCK:
         if _LOCAL_MATCHER is None:
-            from .geetest import nine
-
-            model_path = str(channel.get("model_path") or "").strip() or nine.model_path()
             custom_model = str(channel.get("model_path") or "").strip()
-            if not custom_model:
-                from .geetest import classifier
+            if custom_model:
+                from .geetest import nine
 
-                try:
-                    path = classifier.ensure_model(emit=emit)
-                    if emit:
-                        emit("正在加载极验九宫格专用分类模型")
-                    specialist = classifier.TileClassifier(path)
-
-                    def fallback_factory() -> Any:
-                        fallback_path = nine.ensure_model(nine.model_path(), emit=emit)
-                        if emit:
-                            emit("正在加载本地视觉模型")
-                        return nine.TileMatcher(fallback_path)
-
-                    _LOCAL_MATCHER = _FallbackMatcher(specialist, fallback_factory, emit)
-                    return _LOCAL_MATCHER
-                except Exception as exc:
-                    if emit:
-                        emit(f"专用分类模型不可用，回退通用视觉模型: {exc}")
-            path = nine.ensure_model(model_path, emit=emit)
-            if emit:
-                emit("正在加载本地识别模型")
-            _LOCAL_MATCHER = nine.TileMatcher(path)
+                path = nine.ensure_model(custom_model, emit=emit)
+                if emit:
+                    emit("正在加载本地识别模型")
+                _LOCAL_MATCHER = nine.TileMatcher(path)
+            else:
+                _LOCAL_MATCHER = _default_local_matcher(emit)
         return _LOCAL_MATCHER
+
+
+def _default_local_matcher(emit: Callable[[str], None] | None) -> Any:
+    """默认本地识别链：SigLIP2 主识别 → 专用分类模型 → 通用 CLIP 模型。"""
+    from .geetest import siglip
+
+    try:
+        path = siglip.ensure_model(emit=emit)
+        if emit:
+            emit("正在加载九宫格主识别模型（SigLIP2）")
+        primary: Any = siglip.SiglipMatcher(path)
+    except Exception as exc:
+        if emit:
+            emit(f"九宫格主识别模型不可用（{exc}），改用原有识别流程")
+        return _legacy_local_matcher(emit)
+    return _FallbackMatcher(
+        primary,
+        lambda: _legacy_local_matcher(emit),
+        emit,
+        label="九宫格主识别模型",
+    )
+
+
+def _legacy_local_matcher(emit: Callable[[str], None] | None) -> Any:
+    """原有识别链：极验专用分类模型（90 类模板 + ResNet18）→ 通用 CLIP 模型。"""
+    from .geetest import classifier, nine
+
+    try:
+        path = classifier.ensure_model(emit=emit)
+        if emit:
+            emit("正在加载极验九宫格专用分类模型")
+        specialist = classifier.TileClassifier(path)
+
+        def fallback_factory() -> Any:
+            fallback_path = nine.ensure_model(nine.model_path(), emit=emit)
+            if emit:
+                emit("正在加载本地视觉模型")
+            return nine.TileMatcher(fallback_path)
+
+        return _FallbackMatcher(specialist, fallback_factory, emit)
+    except Exception as exc:
+        if emit:
+            emit(f"专用分类模型不可用，回退通用视觉模型: {exc}")
+    path = nine.ensure_model(nine.model_path(), emit=emit)
+    if emit:
+        emit("正在加载本地识别模型")
+    return nine.TileMatcher(path)
 
 
 def release_matcher() -> None:

@@ -36,6 +36,8 @@ packages = [
 miyouqian = [
     "core/geetest/harness.html",
     "core/geetest/icon_templates.npz",
+    "core/geetest/siglip2_text_embeds.npz",
+    "core/geetest/siglip_labels.txt",
     "templates/push/*",
     "webui/*.html",
     "webui/*.css",

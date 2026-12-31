@@ -137,7 +137,7 @@ games:
     # - tears         # 未定事件簿
     # - honkai2       # 崩坏学园2
   black_list:
-    genshin: []      # 不想签的 UID 加这里
+    genshin: []      # 不想签的 UID 加这里（也可在 Web 控制台账号卡片点「角色签到」勾选）
     starrail: []
     zzz: []
 

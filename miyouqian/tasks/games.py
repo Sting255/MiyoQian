@@ -301,6 +301,40 @@ class GameCheckin:
         awards = data.get("data", {}).get("awards", [])
         return awards if isinstance(awards, list) else []
 
+    def list_roles(self) -> list[dict[str, Any]]:
+        """查询每个启用游戏下的绑定角色及当前排除状态，供控制台选择要签到的角色。"""
+        games = self.config.get("games", {})
+        black_list = games.get("black_list", {})
+        sections: list[dict[str, Any]] = []
+        for game_key in games.get("enabled", []):
+            game = c.GAMES.get(game_key)
+            if not game:
+                continue
+            roles, error = self._get_roles(game)
+            excluded = {str(uid) for uid in black_list.get(game_key, [])}
+            items: list[dict[str, Any]] = []
+            for role in roles:
+                if not isinstance(role, dict):
+                    continue
+                uid = str(role.get("game_uid") or "")
+                if not uid:
+                    continue
+                items.append({
+                    "uid": uid,
+                    "nickname": str(role.get("nickname") or uid),
+                    "region": str(role.get("region") or ""),
+                    "region_name": str(role.get("region_name") or ""),
+                    "level": str(role.get("level") or ""),
+                    "excluded": uid in excluded,
+                })
+            sections.append({
+                "game": game_key,
+                "name": game["name"],
+                "roles": items,
+                "error": error,
+            })
+        return sections
+
     def _get_info(self, game: dict[str, Any], role: dict[str, Any]) -> dict[str, Any]:
         data = read_status(
             self.client,

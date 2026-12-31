@@ -326,6 +326,11 @@ def normalize_config(config: dict[str, Any]) -> None:
     storage.setdefault("log_file", "miyouqian.log")
     cloud_games = config.setdefault("cloud_games", {})
     cloud_games["enabled"] = normalize_cloud_game_enabled(cloud_games.get("enabled", SUPPORTED_CLOUD_GAME_KEYS))
+    games = config.setdefault("games", {})
+    games["enabled"] = normalize_game_enabled(games.get("enabled"))
+    # 网页写入的排除角色 UID 可能来自表单，手改 YAML 时也常写成整数：
+    # 这里统一成字符串列表，避免类型不一致导致黑名单静默失效。
+    games["black_list"] = normalize_game_black_list(games.get("black_list"))
     account_ids: set[str] = set()
     for index, account in enumerate(config["accounts"], start=1):
         if not isinstance(account, dict):

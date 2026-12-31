@@ -41,12 +41,14 @@ from ..core.run_history import HISTORY_LIMIT, account_binding, history_path, rea
 from ..core.config import (
     SHOP_RETRY_LIMITS,
     SENSITIVE_ACCOUNT_FIELDS,
+    SUPPORTED_GAME_KEYS,
     account_config,
     edit_config,
     exchange_plan_signature,
     log_path,
     normalize_account_tasks,
     normalize_config,
+    normalize_game_black_list,
     parse_bool,
     persist_task_credentials,
     run_state_path,
@@ -494,6 +496,78 @@ class WebApp:
                     "overrides": copy.deepcopy(account.get("tasks") or {}),
                     "credentials": {"cookie": bool(account.get("cookie")), "stoken": bool(account.get("stoken")),
                                     "cloud": {key: bool(value) for key, value in account.get("cloud_games", {}).get("tokens", {}).items()}}}
+
+    def account_roles(self, account_id: str) -> dict[str, Any]:
+        """查询账号在每个启用游戏下的绑定角色，供控制台选择要签到的角色。"""
+        with self.lock:
+            self.refresh_config()
+            matches = [account for account in self.config.get("accounts") or [] if account.get("account_id") == account_id]
+            if len(matches) != 1:
+                raise ValueError("账号不存在或身份不唯一")
+            account = copy.deepcopy(matches[0])
+            effective = account_config(self.config, account)
+            revision = self.config_revision()
+        if not (str(account.get("cookie") or "").strip() or str(account.get("stoken") or "").strip()):
+            raise ValueError("该账号还没有登录凭证，请先完成登录")
+        result = {"account_id": account_id, "name": display_account_name(account),
+                  "games": [], "_revision": revision}
+        if not effective.get("games", {}).get("enabled"):
+            return result
+        if not ensure_mainland_ip(effective, lambda _: None, wait=False):
+            raise ValueError("当前出口未通过 IP 检查，暂时无法查询角色")
+        try:
+            with ApiClient(timeout=10, jitter_range=None, connect_retries=0,
+                           domestic_interface=effective["ip_guard"].get("domestic_interface")) as client:
+                result["games"] = GameCheckin(client, effective, account).list_roles()
+        except ApiError as exc:
+            raise ValueError(f"查询绑定角色失败：{exc}") from exc
+        return result
+
+    def set_account_roles(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """按账号保存要排除签到的角色 UID（写入该账号的 tasks.games.black_list）。"""
+        account_id = str(payload.get("account_id") or "").strip()
+        revision = str(payload.get("_revision") or "")
+        raw = payload.get("black_list")
+        if not account_id or not isinstance(raw, dict):
+            raise ValueError("缺少账号或角色排除设置")
+        unknown = [str(game) for game in raw if str(game) not in SUPPORTED_GAME_KEYS]
+        if unknown:
+            raise ValueError(f"不支持的游戏: {'、'.join(unknown)}")
+        requested = normalize_game_black_list(raw)
+        with self._edit_config() as current:
+            if self.config_revision(current) != revision:
+                raise ConfigConflict("配置已更新，请刷新页面后重新选择角色")
+            matches = [item for item in current.get("accounts") or [] if item.get("account_id") == account_id]
+            if len(matches) != 1:
+                raise ConfigConflict("账号已删除或身份发生变化，请刷新页面")
+            account = matches[0]
+            before = copy.deepcopy(account.get("tasks") or {})
+            tasks = copy.deepcopy(before)
+            games = tasks.get("games")
+            if not isinstance(games, dict):
+                games = tasks["games"] = {}
+            excluded = dict(games.get("black_list") or {})
+            for game, uids in requested.items():
+                if uids:
+                    excluded[game] = uids
+                else:
+                    excluded.pop(game, None)
+            if excluded:
+                games["black_list"] = excluded
+            else:
+                games.pop("black_list", None)
+                if not games:
+                    tasks.pop("games", None)
+            candidate = {"tasks": tasks}
+            normalize_account_tasks(candidate)
+            after = candidate.get("tasks") or {}
+            if after != before:
+                if after:
+                    account["tasks"] = after
+                else:
+                    account.pop("tasks", None)
+        return {"account_id": account_id, "before": before, "after": after, "changed": before != after,
+                **self.config_versions(current)}
 
     def copy_account_tasks(self, source_id: str, target_id: str, revision: str, *, confirm: bool) -> dict[str, Any]:
         if not source_id or not target_id or source_id == target_id:
@@ -2191,6 +2265,9 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/accounts/preview":
                 self.send_json(self.app.account_preview(first_query(query, "account_id")))
                 return
+            if path == "/api/accounts/roles":
+                self.send_json(self.app.account_roles(first_query(query, "account_id")))
+                return
             if path == "/api/shop/goods":
                 self.send_json(self.app.shop_goods(str(first_query(query, "game"))))
                 return
@@ -2253,6 +2330,9 @@ class Handler(BaseHTTPRequestHandler):
                     str(payload.get("_revision") or ""), confirm=payload.get("confirm") is True,
                 )
                 self.send_json({"ok": True, **result})
+                return
+            if path == "/api/accounts/roles":
+                self.send_json({"ok": True, **self.app.set_account_roles(payload)})
                 return
             if path == "/api/push/test":
                 result = self.app.test_push_channels(str(payload.get("provider") or ""))

@@ -861,6 +861,7 @@ function renderAccounts() {
               <div class="account-action-group">
                 ${exchangeAccounts[index].reason ? "" : `<button class="ghost" type="button" data-view-balance="${index}">查可用余额</button>`}
                 <button class="ghost" type="button" data-preview-account="${index}" ${account._draft ? "disabled" : ""}>预览与执行</button>
+                <button class="ghost" type="button" data-manage-roles="${index}" ${account._draft ? "disabled" : ""} title="选择每个游戏里要签到的角色">角色签到</button>
               </div>
               <div class="account-action-group">
                 ${
@@ -948,6 +949,9 @@ function renderAccounts() {
   });
   document.querySelectorAll("[data-preview-account]").forEach(button => {
     button.addEventListener("click", () => previewAccount(Number(button.dataset.previewAccount)).catch(error => showToast(error.message)));
+  });
+  document.querySelectorAll("[data-manage-roles]").forEach(button => {
+    button.addEventListener("click", () => manageAccountRoles(Number(button.dataset.manageRoles)).catch(error => showToast(error.message)));
   });
   document.querySelectorAll("[data-copy-tasks]").forEach(button => {
     button.addEventListener("click", () => copyAccountTasks(button.dataset.copyTasks).catch(error => showToast(error.message)));
@@ -1166,6 +1170,9 @@ function accountTaskSummary(account) {
   }
   if (eff.features.cloud_game_checkin) parts.push("云游戏");
   if (eff.features.bbs_tasks) parts.push("米游币");
+  const excluded = Object.values(account.tasks?.games?.black_list || {})
+    .reduce((total, ids) => total + (Array.isArray(ids) ? ids.length : 0), 0);
+  if (excluded) parts.push(`排除 ${excluded} 个角色`);
   return parts.length ? `独立任务：${parts.join(" + ")}` : "独立任务：不执行";
 }
 
@@ -3817,6 +3824,124 @@ async function copyAccountTasks(sourceId) {
   renderAccounts();
   document.querySelector(`[data-toggle-tasks="${index}"]`)?.focus();
   showToast("已复制任务设置");
+}
+
+function roleGameSection(group) {
+  const roles = Array.isArray(group.roles) ? group.roles : [];
+  const rows = roles
+    .map((role) => {
+      const meta = [role.uid, role.region_name || role.region].filter(Boolean).join(" · ");
+      return `<label class="check-row">
+        <input type="checkbox" data-role-uid="${escapeAttr(role.uid)}" ${role.excluded ? "" : "checked"} />
+        <span><strong>${escapeHtml(role.nickname || role.uid)}</strong><small>${escapeHtml(meta)}</small></span>
+      </label>`;
+    })
+    .join("");
+  const empty = group.error
+    ? `<p class="role-empty">查询失败：${escapeHtml(group.error)}</p>`
+    : `<p class="role-empty">未找到绑定角色</p>`;
+  const count = roles.length ? `${roles.length} 个角色` : group.error ? "查询失败" : "无角色";
+  return `<section class="role-game" data-role-group="${escapeAttr(group.game)}">
+    <div class="role-game-head"><strong>${escapeHtml(group.name)}</strong><small>${escapeHtml(count)}</small></div>
+    ${roles.length ? `<div class="role-list">${rows}</div>` : empty}
+  </section>`;
+}
+
+function collectRoleBlackList(dialog) {
+  const blackList = {};
+  dialog.querySelectorAll("[data-role-group]").forEach((group) => {
+    const boxes = Array.from(group.querySelectorAll("[data-role-uid]"));
+    if (!boxes.length) return;
+    blackList[group.dataset.roleGroup] = boxes
+      .filter((box) => !box.checked)
+      .map((box) => box.dataset.roleUid);
+  });
+  return blackList;
+}
+
+function showRoleManageDialog(accountName, data) {
+  const opener = document.activeElement;
+  const dialog = document.createElement("dialog");
+  dialog.className = "modal-card shop-account-dialog role-dialog";
+  dialog.setAttribute("aria-label", "角色签到");
+  dialog.innerHTML = `
+    <div class="modal-head">
+      <div><h2>角色签到 · ${escapeHtml(accountName)}</h2><p>勾选要参与每日签到的角色，取消勾选的角色会被跳过。只影响这个账号。</p></div>
+      <button class="ghost icon-only" type="button" data-modal-cancel title="关闭">
+        <svg><use href="#i-x"></use></svg>
+      </button>
+    </div>
+    ${data.games.map(roleGameSection).join("")}
+    <div class="modal-actions">
+      <button class="ghost" type="button" data-modal-cancel>取消</button>
+      <button class="primary" type="button" data-modal-confirm>保存角色范围</button>
+    </div>`;
+  return new Promise((resolve) => {
+    let result = null;
+    dialog.addEventListener("close", () => {
+      dialog.remove();
+      if (opener?.isConnected) opener.focus();
+      resolve(result);
+    }, { once: true });
+    dialog.querySelectorAll("[data-modal-cancel]").forEach((button) => {
+      button.addEventListener("click", () => dialog.close());
+    });
+    dialog.querySelector("[data-modal-confirm]").addEventListener("click", () => {
+      const blackList = collectRoleBlackList(dialog);
+      if (!Object.keys(blackList).length) {
+        showToast("没有查询到可选择的角色，无法保存");
+        return;
+      }
+      result = blackList;
+      dialog.close();
+    });
+    dialog.addEventListener("click", (event) => {
+      if (event.target !== dialog) return;
+      const box = dialog.getBoundingClientRect();
+      if (event.clientX < box.left || event.clientX > box.right || event.clientY < box.top || event.clientY > box.bottom) dialog.close();
+    });
+    document.body.append(dialog);
+    dialog.showModal();
+  });
+}
+
+async function manageAccountRoles(index) {
+  collectConfig();
+  const account = config.accounts?.[index];
+  if (!account || account._draft) throw new Error("请先保存账号");
+  if (hasPendingConfigEdits() || configConflict) {
+    throw new Error("请先完成当前设置的保存，再选择角色");
+  }
+  showToast("正在查询绑定角色…");
+  const data = await api(`/api/accounts/roles?account_id=${encodeURIComponent(account.account_id)}`);
+  if (!data.games?.length) {
+    showToast("该账号没有启用游戏社区签到");
+    return;
+  }
+  const blackList = await showRoleManageDialog(data.name || accountLabel(account), data);
+  if (!blackList) return;
+  if (config._revision !== data._revision) {
+    throw new Error("配置已更新，请刷新页面后重新选择角色");
+  }
+  const version = configEditVersion;
+  const result = await api("/api/accounts/roles", {
+    method: "POST",
+    body: JSON.stringify({ account_id: account.account_id, black_list: blackList, _revision: data._revision }),
+  });
+  if (configEditVersion !== version || hasPendingConfigEdits()) {
+    showConfigSaveError("角色设置已保存，页面同时有新编辑，请核对后重新载入配置");
+    return;
+  }
+  config._revision = result._revision;
+  config._non_shop_revision = result._non_shop_revision;
+  statusCache.snapshot = "";
+  delete statusCache.shop_exchange;
+  const current = config.accounts.find(item => item.account_id === account.account_id);
+  if (current) current.tasks = result.after || {};
+  const saved = savedConfig?.accounts.find(item => item.account_id === account.account_id);
+  if (saved) saved.tasks = result.after || {};
+  renderAccounts();
+  showToast(result.changed ? "角色签到范围已保存" : "角色签到范围没有变化");
 }
 
 async function previewAccount(index) {

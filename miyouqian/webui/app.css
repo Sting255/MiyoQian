@@ -1579,6 +1579,43 @@ dialog.shop-account-dialog::backdrop {
   background: rgba(15, 23, 42, 0.32);
 }
 
+.role-dialog {
+  width: min(520px, 100%);
+}
+
+.role-game {
+  display: grid;
+  gap: 8px;
+}
+
+.role-game-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.role-game-head small,
+.role-list .check-row small,
+.role-empty {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.role-list {
+  display: grid;
+  gap: 8px;
+}
+
+.role-list .check-row span {
+  display: grid;
+  gap: 2px;
+}
+
+.role-empty {
+  margin: 0;
+}
+
 .modal-head p {
   margin-top: 4px;
   color: var(--muted);
